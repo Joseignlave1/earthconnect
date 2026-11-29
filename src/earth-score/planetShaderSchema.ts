@@ -265,6 +265,34 @@ const bodies: Record<Body, BodySchema> = {
   moon: compileBodySchema(moon),
   mars: compileBodySchema(mars),
 }
+
+/** Transport-independent metadata; copies cannot mutate the compiled shader schema. */
+export const PLANET_SHADER_FIELD_GROUPS: Readonly<
+  Record<
+    Body,
+    readonly Readonly<{
+      group: string
+      fields: readonly Readonly<Pick<Field, 'name' | 'id' | 'unit' | 'description'>>[]
+    }>[]
+  >
+> = Object.freeze({
+  moon: describeBody('moon'),
+  mars: describeBody('mars'),
+})
+
+function describeBody(body: Body) {
+  return Object.freeze(
+    bodies[body].groups.map(({ name: group, fields }) =>
+      Object.freeze({
+        group,
+        fields: Object.freeze(
+          fields.map(({ name, id, unit, description }) => Object.freeze({ name, id, unit, description })),
+        ),
+      }),
+    ),
+  )
+}
+
 const types = Array.from(
   new Map(
     Object.values(bodies)

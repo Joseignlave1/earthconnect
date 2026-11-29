@@ -1,0 +1,135 @@
+import { ASSISTANT_TOOLS, TOOL_LIMITS } from './contract.ts'
+import type { JsonSchema, JsonValue, ToolError, ToolInput, ToolName } from './contract.ts'
+import { PLANET_SHADER_FIELD_GROUPS } from '../../earth-score/planetShaderSchema.ts'
+
+type Validation<T = unknown> = { ok: true; value: T } | { ok: false; error: ToolError }
+
+function invalid(path: string, message: string, field?: string): Validation<never> {
+  return {
+    ok: false,
+    error: {
+      code: 'INVALID_ARGUMENTS',
+      message: `${path || 'input'} ${message}. Correct the arguments and retry.`,
+      details: { path, ...(field === undefined ? {} : { field }) },
+    },
+  }
+}
+
+function validate(schema: JsonSchema, input: unknown, path: string): Validation<JsonValue> {
+  switch (schema.type) {
+    case 'object': {
+      if (
+        !input ||
+        typeof input !== 'object' ||
+        Array.isArray(input) ||
+        (Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null)
+      ) {
+        return invalid(path, 'must be an object')
+      }
+      const source = input as Record<string, unknown>
+      for (const key of Object.keys(source)) {
+        if (!Object.hasOwn(schema.properties, key)) return invalid(path ? `${path}.${key}` : key, 'is not allowed')
+      }
+      const result: Record<string, JsonValue> = {}
+      for (const [key, property] of Object.entries(schema.properties)) {
+        const childPath = path ? `${path}.${key}` : key
+        if (!Object.hasOwn(source, key)) {
+          if (property.default !== undefined) {
+            const checked = validate(property, property.default, childPath)
+            if (!checked.ok) return checked
+            result[key] = checked.value
+          } else if (schema.required?.includes(key)) return invalid(childPath, 'is required')
+        } else {
+          const checked = validate(property, source[key], childPath)
+          if (!checked.ok) return checked
+          result[key] = checked.value
+        }
+      }
+      return { ok: true, value: result }
+    }
+    case 'array': {
+      if (!Array.isArray(input)) return invalid(path, 'must be an array')
+      if (schema.minItems !== undefined && input.length < schema.minItems) {
+        return invalid(path, `must contain at least ${schema.minItems} item(s)`)
+      }
+      if (schema.maxItems !== undefined && input.length > schema.maxItems) {
+        return invalid(path, `must contain at most ${schema.maxItems} item(s)`)
+      }
+      const result: JsonValue[] = []
+      for (let index = 0; index < input.length; index++) {
+        const checked = validate(schema.items, input[index], `${path}[${index}]`)
+        if (!checked.ok) return checked
+        result.push(checked.value)
+      }
+      return { ok: true, value: result }
+    }
+    case 'string': {
+      if (typeof input !== 'string') return invalid(path, 'must be a string')
+      const length = Array.from(input).length
+      if (schema.minLength !== undefined && length < schema.minLength) {
+        return invalid(
+          path,
+          schema.minLength === 1 ? 'must not be empty' : `must have at least ${schema.minLength} characters`,
+        )
+      }
+      if (schema.maxLength !== undefined && length > schema.maxLength) {
+        return invalid(path, `must have at most ${schema.maxLength} characters`)
+      }
+      if (schema.pattern !== undefined && !new RegExp(schema.pattern, 'u').test(input)) {
+        return invalid(path, `must match ${schema.pattern}`)
+      }
+      if (schema.enum && !schema.enum.includes(input)) {
+        return invalid(path, 'must be one of the documented values', path.startsWith('fields[') ? input : undefined)
+      }
+      return { ok: true, value: input }
+    }
+    case 'number':
+    case 'integer': {
+      if (typeof input !== 'number' || !Number.isFinite(input)) return invalid(path, 'must be a finite number')
+      if (schema.type === 'integer' && !Number.isInteger(input)) return invalid(path, 'must be an integer')
+      if (schema.minimum !== undefined && input < schema.minimum)
+        return invalid(path, `must be at least ${schema.minimum}`)
+      if (schema.maximum !== undefined && input > schema.maximum)
+        return invalid(path, `must be at most ${schema.maximum}`)
+      if (schema.enum && !schema.enum.includes(input)) return invalid(path, 'must be one of the documented values')
+      return { ok: true, value: input }
+    }
+    case 'boolean':
+      if (typeof input !== 'boolean') return invalid(path, 'must be a boolean')
+      if (schema.enum && !schema.enum.includes(input)) return invalid(path, 'must be one of the documented values')
+      return { ok: true, value: input }
+  }
+}
+
+export function validateToolInput<N extends ToolName>(name: N, input: unknown): Validation<ToolInput<N>>
+export function validateToolInput(name: string, input: unknown): Validation
+export function validateToolInput(name: string, input: unknown): Validation {
+  const tool = ASSISTANT_TOOLS.find(tool => tool.name === name)
+  if (!tool) return invalid('name', `is unknown (${name}); choose a name from ASSISTANT_TOOLS`)
+  const checked = validate(tool.inputSchema, input, '')
+  if (!checked.ok) return checked
+
+  if (name === 'compare_region') {
+    const { bounds } = checked.value as ToolInput<'compare_region'>
+    if (bounds.south >= bounds.north) return invalid('bounds.north', 'must be greater than bounds.south')
+    if (bounds.west >= bounds.east)
+      return invalid('bounds.east', 'must be greater than bounds.west; do not cross the antimeridian')
+    if (bounds.north - bounds.south > TOOL_LIMITS.maxRegionSpanDeg) {
+      return invalid('bounds.north', `must be within ${TOOL_LIMITS.maxRegionSpanDeg} degrees of bounds.south`)
+    }
+    if (bounds.east - bounds.west > TOOL_LIMITS.maxRegionSpanDeg) {
+      return invalid('bounds.east', `must be within ${TOOL_LIMITS.maxRegionSpanDeg} degrees of bounds.west`)
+    }
+  }
+  if (name === 'sample_planetary_point') {
+    const { body, fields } = checked.value as ToolInput<'sample_planetary_point'>
+    const allowed = new Set(
+      PLANET_SHADER_FIELD_GROUPS[body].flatMap(({ group, fields }) => fields.map(field => `${group}.${field.name}`)),
+    )
+    for (const [index, field] of (fields ?? []).entries()) {
+      if (!allowed.has(field))
+        return invalid(`fields[${index}]`, `is unavailable for ${body}; read get_wgsl_reference`, field)
+    }
+  }
+  return checked
+}
