@@ -432,7 +432,7 @@ For example, a staged tool currently returns
 7. `inspect_cell({latitude, longitude, fileId, fields:["slope_mean_deg","relief_5km_m"]})`
    at a returned peak to explain the comparison when read-cells is available.
 
-Today steps 6–7 return `NOT_AVAILABLE`. Explain that limitation and use the real summary;
+The workspace host supports steps 6–7; a host without `topSites`/`readCell` returns `NOT_AVAILABLE`. Explain that limitation and use the real summary;
 do not claim to have inspected specific Earth measurements.
 
 ### Fix a shader that does not compile
@@ -513,10 +513,9 @@ the host. No runtime module in this implementation imports `.wgsl?raw` or requir
    previews sharing a device. Choose `BUSY` for another request on the same occupied preview;
    do not silently cancel it. `cancel_run` remains an explicit separate action.
 
-Before connecting the host, make per-file result ownership explicit. `inspect_cell` accepts a
-`fileId`, while `AssistantToolHost.readCell` currently does not; add an optional file identifier
-or a separate per-file score reader when implementing the adapter. Return the selected preview's
-score snapshot, even after a different comparison has run on the shared GPU.
+Per-file result ownership is explicit: `AssistantToolHost.readCell` receives the optional `fileId`
+of `inspect_cell` and returns that file preview's score snapshot, even after a different comparison
+has run on the shared GPU. `setProjection` returns the body shown afterwards.
 
 Track the assembled module or all executed file versions internally. Editing a helper can change
 the result without changing `score.wgsl`; `ScoreSummary.sourceVersion` alone is therefore not a
@@ -566,9 +565,31 @@ mode automatically: optional arguments and the body/bounds semantic checks still
 contract's validator. Use `ToolInput<N>`, `ToolOutput<N>`, `ToolResult<T>`, and `AssistantToolHost`
 for typed dispatch in task 2, and share `buildWgslReference()` with the system prompt and tool.
 
+## Workspace host
+
+`dispatchTool(host, name, input, signal?)` in `src/assistant/tools/dispatch.ts` is the single entry
+point for both consumers. It validates the input, checks files and versions, applies patches,
+enforces the run timeout, rounds numbers, caps diagnostics and sources, applies `limitResult`,
+and converts every failure into a `ToolResult` error; it never throws. Hosts throw `ToolFailure`
+for operational errors with a fixed code.
+
+`WorkspaceToolHost` (`src/workspace/assistantToolHost.ts`) adapts the shader project and the
+mounted previews; `SharedSkyWorkspace` builds it with `useAssistantToolHost` and publishes it
+through `getAssistantToolHost()`/`subscribeAssistantToolHost()` in `src/assistant/toolHostStore.ts`.
+In development, `globalThis.earthConnectTools.call(name, input)` dispatches against it.
+
+- **Runs** go through the preview's own Run path and await the session's `onRunSettled`
+  notification for the exact assembled source. A preview already running that source (the
+  automatic preview after an edit) is awaited instead of restarted; a different source is `BUSY`.
+  A closed or hidden preview is opened first.
+- **Edits** replace the source and refresh the editor models immediately; the editor's undo
+  history for that file restarts.
+- `rank_regions` and `inspect_cell` are available: `topSites` and `readCell` read the file's
+  preview. `compare_region` still returns `NOT_AVAILABLE` until region statistics exist.
+
 ## Verification
 
-Run `npm run test:assistant`, `npm run test:shader`, `npx tsc -b --noEmit`, `npm run lint`,
+Run `npm run test:assistant` (contract, dispatch, and host suites), `npm run test:shader`, `npx tsc -b --noEmit`, `npm run lint`,
 and `npm run format:check` with Node 24. The assistant suite needs neither downloaded assets nor
 GPU/browser access. Shader regression first fetches pinned render assets and can be blocked by
 network access independently of this contract. Run formatting checks on changed files when a

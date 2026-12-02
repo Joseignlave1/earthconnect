@@ -450,6 +450,17 @@ export function packPlanetaryShaderPoints(samples: readonly PlanetaryShaderSampl
   return packed
 }
 
+/** A sample's values by `group.field`, exactly as score shaders see them; null where missing. */
+export function planetaryShaderMeasurements(sample: PlanetaryShaderSample) {
+  const point = normalizedPoint(sample)
+  return point.schema.groups.flatMap(group =>
+    group.fields.map(field => {
+      const value = point.values[field.valueIndex]
+      return { field: `${group.name}.${field.name}`, value: value === missing ? null : value, unit: field.unit }
+    }),
+  )
+}
+
 /** Create a typed, self-contained WGSL expression that captures a live point. */
 export function freezePlanetaryShaderPoint(sample: PlanetaryShaderSample) {
   const point = normalizedPoint(sample)

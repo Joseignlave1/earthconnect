@@ -357,26 +357,46 @@ export class SurfaceScoring {
     else void this.reportComputedPick(selection, this.state.computed)
   }
 
+  /** Score code of the displayed computed map at a coordinate; MISSING outside the grid or for missing cells. */
+  private async readScoreCode(
+    device: GPUDevice,
+    map: ScoreTextures,
+    source: ComputedSource,
+    point: Pick<Selection, 'latitude' | 'longitude'>,
+  ) {
+    const address = source.layout.addressAt(point.longitude, point.latitude)
+    return address
+      ? await readComputedScore(
+          device,
+          map,
+          this.state.bankSize,
+          Math.floor(address.address / SIZE ** 2),
+          address.x,
+          address.y,
+        )
+      : MISSING
+  }
+
+  /** Displayed computed score at a coordinate, or null for a missing cell or before a computed map is shown. */
+  async scoreAt(latitude: number, longitude: number): Promise<number | null> {
+    const device = this.state.resources.computeDevice
+    const map = this.state.scoreMap
+    const source = this.state.computed
+    if (!device || !map || !source) return null
+    const code = await this.readScoreCode(device, map, source, { latitude, longitude })
+    return code === MISSING ? null : code / 65534
+  }
+
   private async reportComputedPick(selection: Selection, source: ComputedSource) {
     const device = this.state.resources.computeDevice
     const map = this.state.scoreMap
     if (!device || !map) return
-    const address = source.layout.addressAt(selection.longitude, selection.latitude)
     const current = () =>
       this.state.selected === selection &&
       this.state.computed === source &&
       this.state.resources.computeDevice === device
     try {
-      const code = address
-        ? await readComputedScore(
-            device,
-            map,
-            this.state.bankSize,
-            Math.floor(address.address / SIZE ** 2),
-            address.x,
-            address.y,
-          )
-        : MISSING
+      const code = await this.readScoreCode(device, map, source, selection)
       if (current()) this.state.onPick(selection, code === MISSING ? null : code / 65534)
     } catch (error) {
       if (current()) this.state.onError(error instanceof Error ? error : new Error(String(error)))

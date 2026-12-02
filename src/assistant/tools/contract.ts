@@ -173,7 +173,10 @@ export type ToolName = keyof ToolInputMap
 export type ToolInput<N extends ToolName> = ToolInputMap[N]
 export type ToolOutput<N extends ToolName> = ToolOutputMap[N]
 
-/** Types only: the workspace adapter and dispatch/confirmation policies belong to task 2. */
+/**
+ * Types only: `dispatchTool` validates, checks files and versions, rounds, and limits results;
+ * a host only adapts the workspace. Throw `ToolFailure` for operational errors with a fixed code.
+ */
 export interface AssistantToolHost {
   listFiles(): { id: string; name: string; kind: FileKind | 'example'; closed: boolean; source: string }[]
   readFile(fileId: string): { id: string; name: string; source: string } | undefined
@@ -184,11 +187,19 @@ export interface AssistantToolHost {
   cancelRun(fileId: string): boolean
   lastSummary(fileId: string): ScoreSummary | undefined
   topSites?(fileId: string, limit: number): ScoredSite[] | undefined
-  readCell?(latitude: number, longitude: number, fields: string[]): Promise<InspectedCell>
+  /** With fileId, score is that file's preview score at the cell; otherwise null. */
+  readCell?(
+    latitude: number,
+    longitude: number,
+    fields: string[],
+    fileId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<InspectedCell>
   regionStats?(fileId: string, bounds: RegionBounds, fields: string[]): Promise<RegionStats>
   samplePoint(body: PlanetaryBody, latitude: number, longitude: number, signal: AbortSignal): Promise<SampledPoint>
   focus(body: FocusBody, fileId?: string): void
-  setProjection(projection: Projection, fileId?: string): void
+  /** Returns the body shown after the change; plane always focuses Earth. */
+  setProjection(projection: Projection, fileId?: string): FocusBody
   placeReferencePoint(body: PlanetaryBody, latitude: number, longitude: number, fileId?: string): void
 }
 

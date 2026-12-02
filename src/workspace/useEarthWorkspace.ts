@@ -43,13 +43,27 @@ export function useEarthWorkspace(
   )
   const focus = useCallback<Commands['focus']>(body => commands.current?.focus(body), [])
   const runShader = useCallback<Commands['runShader']>(source => commands.current?.runShader(source), [])
-  const cancelShader = useCallback(() => commands.current?.cancelShader(), [])
+  const cancelShader = useCallback(() => commands.current?.cancelShader() ?? false, [])
   const topSites = useCallback<Commands['topSites']>(limit => commands.current?.topSites(limit) ?? null, [])
   const readCellAt = useCallback<Commands['readCellAt']>(
     (...args) =>
       commands.current?.readCellAt(...args) ?? Promise.reject(new Error('The Earth workspace is still starting.')),
     [],
   )
+  const runningSource = useCallback(() => commands.current?.runningSource() ?? null, [])
+  const shownResult = useCallback(() => commands.current?.shownResult() ?? null, [])
+  const scoreAt = useCallback<Commands['scoreAt']>(
+    (...args) => commands.current?.scoreAt(...args) ?? Promise.resolve(null),
+    [],
+  )
+  // Listeners follow the session across remounts, so callers subscribe once per preview.
+  const settleListeners = useRef(new Set<Parameters<Commands['onRunSettled']>[0]>())
+  const onRunSettled = useCallback<Commands['onRunSettled']>(listener => {
+    settleListeners.current.add(listener)
+    return () => {
+      settleListeners.current.delete(listener)
+    }
+  }, [])
   const reportSourcePick = useEffectEvent((body: BodyId, point: Pick<Reference, 'latitude' | 'longitude'>) => {
     onSourcePick?.(body, point.latitude, point.longitude)
   })
@@ -66,10 +80,15 @@ export function useEarthWorkspace(
       (body, point) => reportSourcePick(body, point),
     )
     commands.current = session
+    const listeners = settleListeners.current
+    const stopSettling = session.onRunSettled(settlement => {
+      for (const listener of [...listeners]) listener(settlement)
+    })
     session.start()
     return () => {
       commands.current = null
       session.dispose()
+      stopSettling()
     }
   }, [canvasRef, assets, resources, initialView])
 
@@ -85,5 +104,9 @@ export function useEarthWorkspace(
     cancelShader,
     topSites,
     readCellAt,
+    runningSource,
+    shownResult,
+    scoreAt,
+    onRunSettled,
   }
 }

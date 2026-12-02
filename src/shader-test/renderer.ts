@@ -71,6 +71,10 @@ export class SurfaceRenderer {
     return this.state.scores.topScoreSites(limit)
   }
 
+  scoreAt(latitude: number, longitude: number): Promise<number | null> {
+    return this.state.scores.scoreAt(latitude, longitude)
+  }
+
   setHeroBodies(bodies: SolarBodies) {
     this.state.frameLoop.setHeroBodies(bodies)
   }

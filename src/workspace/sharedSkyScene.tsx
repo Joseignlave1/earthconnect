@@ -14,6 +14,8 @@ import marsCamera from '../assets/mars-camera.webp'
 import moonCamera from '../assets/moon-camera.webp'
 import type { WorkspaceAssets } from './workspaceAssets.ts'
 import type { WgslDiagnostic } from './WgslEditor'
+import type { PreviewControl } from './assistantToolHost.ts'
+import { usePreviewControl } from './usePreviewControl.ts'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources'
 import { formatPointCall, type PlanetaryCoordinates } from './planetaryPointCache.ts'
 import {
@@ -290,10 +292,11 @@ type SkySceneProps = {
   run?: SceneRun
   onDiagnostics?: (diagnostics: WgslDiagnostic[] | undefined) => void
   onInsert?: (text: string) => void
+  /** Receives this preview's controls for the assistant tools while it is mounted. */
+  onControl?: (control: PreviewControl | null) => void
 }
 
 type SceneEngine = ReturnType<typeof useEarthWorkspace>
-
 function useSceneShader(
   engine: SceneEngine,
   { assembled, visible = true, run, onReady, onDiagnostics, fileId }: SkySceneProps,
@@ -546,7 +549,7 @@ function ScenePreviewFooter({
 }
 
 export function SkyScene(props: SkySceneProps) {
-  const { assets, resources, fileId, onInsert, footer, initialView } = props
+  const { assets, resources, fileId, onInsert, footer, initialView, onControl } = props
   const canvas = useRef<HTMLCanvasElement>(null)
   const [pointActions, setPointActions] = useState<PointActions | null>(null)
   const [body, setBody] = useState<World>('earth')
@@ -576,6 +579,8 @@ export function SkyScene(props: SkySceneProps) {
   function pickPoint(source: BodyId, latitude: number, longitude: number) {
     if (body === source) stagePoint(source, latitude, longitude)
   }
+
+  usePreviewControl({ engine, body, focus, project, stagePoint }, onControl)
 
   function openSurfaceActions(event: ReactMouseEvent<HTMLCanvasElement>) {
     const point = engine.pickSourceAt(event.clientX, event.clientY)

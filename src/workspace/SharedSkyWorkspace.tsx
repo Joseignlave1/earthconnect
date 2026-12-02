@@ -29,6 +29,8 @@ import {
 import { initialPreviewFileId } from './shaderLayout.ts'
 import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 import { SkyScene, type SceneRun } from './sharedSkyScene.tsx'
+import type { PreviewControl } from './assistantToolHost.ts'
+import { useAssistantToolHost } from './useAssistantToolHost.ts'
 import './SharedSkyWorkspace.css'
 
 const WgslEditor = lazy(() => import('./WgslEditor'))
@@ -62,6 +64,17 @@ function readVim() {
   }
 }
 
+const prewarmParkingStyle = {
+  position: 'fixed',
+  left: 0,
+  top: 0,
+  width: '60vw',
+  height: '100vh',
+  visibility: 'hidden',
+  pointerEvents: 'none',
+  zIndex: -1,
+} as const
+
 function FilePreview({
   assets,
   file,
@@ -73,8 +86,10 @@ function FilePreview({
   onInsert,
   footer,
   onPreviewReady,
+  onRegister,
 }: {
   onPreviewReady: (fileId: string) => void
+  onRegister: (fileId: string, control: PreviewControl | null) => void
   footer?: boolean
   assets: WorkspaceAssets
   file: string
@@ -91,6 +106,7 @@ function FilePreview({
   )
   const insert = useCallback((text: string) => onInsert(file, text), [file, onInsert])
   const onReady = useCallback(() => onPreviewReady(file), [file, onPreviewReady])
+  const onControl = useCallback((control: PreviewControl | null) => onRegister(file, control), [file, onRegister])
   return (
     <SkyScene
       assets={assets}
@@ -103,6 +119,7 @@ function FilePreview({
       run={run}
       onDiagnostics={diagnostics}
       onInsert={insert}
+      onControl={onControl}
       initialView={file === helloWorldExample.id ? helloWorldInitialView : undefined}
     />
   )
@@ -184,10 +201,17 @@ function useShaderProjectFiles(initialProject: ShaderProject, onProjectChange: W
     previewTimer.current = setTimeout(publishProject, 120)
   }
 
-  function changeShader(id: string, source: string) {
+  /** Assistant edits publish immediately so the editor models refresh; typing waits for the preview timer. */
+  function changeShader(id: string, source: string, immediate = false) {
     const project = currentProject.current
     const next = editProjectSource(project, id, source)
-    if (next !== project) updateProject(next, false)
+    if (next !== project) updateProject(next, immediate)
+  }
+
+  function createFile(name: string, kind: 'shader' | 'helper', source: string) {
+    const id = crypto.randomUUID()
+    updateProject({ activeFileId: id, files: [...currentProject.current.files, { id, name, source, kind }] })
+    return id
   }
 
   function showFile(id: string) {
@@ -204,9 +228,7 @@ function useShaderProjectFiles(initialProject: ShaderProject, onProjectChange: W
     const { files } = currentProject.current
     let number = 1
     while (files.some(file => file.name.toLowerCase() === `shader-${number}.wgsl`)) number++
-    const id = crypto.randomUUID()
-    const source = kind === 'shader' ? DEFAULT_SCORE_SHADER : ''
-    updateProject({ activeFileId: id, files: [...files, { id, name: `shader-${number}.wgsl`, source, kind }] })
+    createFile(`shader-${number}.wgsl`, kind, kind === 'shader' ? DEFAULT_SCORE_SHADER : '')
   }
 
   function closeFile(id: string) {
@@ -239,6 +261,8 @@ function useShaderProjectFiles(initialProject: ShaderProject, onProjectChange: W
     addFile,
     closeFile,
     renameFile,
+    readProject: useCallback(() => currentProject.current, []),
+    createFile,
   }
 }
 
@@ -486,6 +510,7 @@ export default function SharedSkyWorkspace({
   onReady,
 }: WorkspaceProps) {
   const [workbenchFailed, setWorkbenchFailed] = useState(false)
+  const projectFiles = useShaderProjectFiles(initialProject, onProjectChange)
   const {
     project,
     shaderFiles,
@@ -498,7 +523,7 @@ export default function SharedSkyWorkspace({
     addFile,
     closeFile,
     renameFile,
-  } = useShaderProjectFiles(initialProject, onProjectChange)
+  } = projectFiles
   const programFor = useMemo(() => shaderModulePrograms(shaderFiles), [shaderFiles])
   const { vim, toggleVim } = useEditorVim()
   const previews = useShaderPreviewState()
@@ -524,6 +549,9 @@ export default function SharedSkyWorkspace({
     previews.previewShader(fileId)
   }
 
+  const shownPreviews = workbenchFailed ? [activeFile] : visiblePreviews
+  const assistant = useAssistantToolHost(projectFiles, { runPreview, visiblePreviews: shownPreviews, resources })
+
   function renderPreview(fileId: string) {
     return (
       <FilePreview
@@ -531,6 +559,7 @@ export default function SharedSkyWorkspace({
         assets={assets}
         file={fileId}
         onPreviewReady={workbenchFailed ? onFallbackReady : previewHosts.onPreviewReady}
+        onRegister={assistant.registerPreview}
         footer={!workbenchFailed}
         assembled={programFor(fileId)}
         visible={workbenchFailed || visiblePreviews.includes(fileId)}
@@ -544,20 +573,7 @@ export default function SharedSkyWorkspace({
 
   return (
     <main className="shared-sky" data-with-editor="" data-workbench-failed={workbenchFailed ? '' : undefined}>
-      <div
-        ref={prewarmParking}
-        aria-hidden="true"
-        style={{
-          position: 'fixed',
-          left: 0,
-          top: 0,
-          width: '60vw',
-          height: '100vh',
-          visibility: 'hidden',
-          pointerEvents: 'none',
-          zIndex: -1,
-        }}
-      />
+      <div ref={prewarmParking} aria-hidden="true" style={prewarmParkingStyle} />
       <ShaderWorkbench
         onPreviewHosts={previewHosts.onPreviewHosts}
         onVisiblePreviews={updateVisiblePreviews}
@@ -582,6 +598,7 @@ export default function SharedSkyWorkspace({
         onRun={runPreview}
         insertion={previews.insertion}
         onInserted={previews.clearInsertion}
+        onWorkbench={assistant.onWorkbench}
       />
       {workbenchFailed
         ? renderPreview(activeFile)
