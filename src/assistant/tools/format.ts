@@ -69,8 +69,10 @@ export function limitResult<T>(value: T, maxChars: number = TOOL_LIMITS.maxResul
     }
     target.owner.truncated = true
     let excess = size() - maxChars
-    while (excess > 0 && target.array.length) {
-      const last = target.array.pop()!
+    while (excess > 0) {
+      // JsonValue never contains undefined, so undefined means the array is empty.
+      const last = target.array.pop()
+      if (last === undefined) break
       excess -= JSON.stringify(last).length + (target.array.length ? 1 : 0)
     }
   }
