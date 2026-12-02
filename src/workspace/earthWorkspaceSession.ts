@@ -8,6 +8,7 @@ import {
 import { ScoreShaderError } from '../earth-score/custom-shader.ts'
 import { friendlyApiError } from '../earthIndexApi.ts'
 import type { BodyId } from '../explorerData.ts'
+import type { ScoreSite } from '../shader-test/computed-score-layout.ts'
 import { SurfaceRenderer } from '../shader-test/renderer.ts'
 import { scoreManifestUrl, type WorkspaceAssets } from './workspaceAssets.ts'
 import type { SolarFocus } from './solarCamera.ts'
@@ -20,6 +21,8 @@ import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 export type Reference = { body: BodyId; latitude: number; longitude: number }
 type Inspection = { latitude: number; longitude: number; score: number | null; elevation: number | null }
 type Job = { source: string }
+/** Ranked regional peaks of the last shown run, with the assembled source that produced them. */
+export type TopSites = { source: string; sites: ScoreSite[] }
 type World = ReturnType<EarthWorkspaceResources['acquireWorld']>
 export type Commands = {
   place: (reference: Reference) => void
@@ -30,6 +33,7 @@ export type Commands = {
   focus: (body: SolarFocus) => void
   runShader: (source: string) => void
   cancelShader: () => void
+  topSites: (limit: number) => TopSites | null
 }
 export type WorkspaceState = {
   busy: boolean
@@ -458,6 +462,10 @@ export class EarthWorkspaceSession implements Commands {
 
   pickSourceAt(x: number, y: number) {
     return this.renderer?.pickSourceAt(x, y)
+  }
+  topSites(limit: number): TopSites | null {
+    const sites = this.renderer?.topScoreSites(limit)
+    return sites && this.shownJob ? { source: this.shownJob.source, sites } : null
   }
   runShader(source: string) {
     void this.run({ source })

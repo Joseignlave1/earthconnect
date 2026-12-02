@@ -9,6 +9,7 @@ import {
   scoreTexturesMatch,
   type ScoreTextures,
 } from './computed-scores.ts'
+import { topScoreSites, type ScoreSite } from './computed-score-layout.ts'
 import type { SharedScoreLease } from './sharedScores.ts'
 import type { ScoreDescription, ComputedSource, SavedScoreSlot } from './surfaceTypes.ts'
 import type { SurfaceState } from './surfaceState.ts'
@@ -31,6 +32,12 @@ export class SurfaceScoring {
     return center
       ? { latitude: center.latitude, longitude: center.longitude, score: this.state.distribution.best }
       : null
+  }
+
+  /** Ranked regional peaks of the displayed computed score map, or null before one is shown. */
+  topScoreSites(limit: number): ScoreSite[] | null {
+    const computed = this.state.computed
+    return computed ? topScoreSites(computed.layout, computed.peaks, limit) : null
   }
 
   private isSlotOwned(textures: ScoreTextures | null): boolean {
@@ -131,7 +138,7 @@ export class SurfaceScoring {
     const bankCount = map.banks.length
     const sites = earth.layout.sites.length
     const existingTextures = this.reusableSlotTextures(slot, bankCount, sites)
-    const { textures, histogram, bestAddress, bytes } = await prepareComputedScores(
+    const { textures, histogram, peaks, bestAddress, bytes } = await prepareComputedScores(
       device,
       earth,
       this.state.bankSize,
@@ -148,7 +155,7 @@ export class SurfaceScoring {
     const distribution = new ScoreDistribution(histogram)
     const entry: SavedScoreSlot = {
       textures,
-      computed: { layout: earth.layout, bestAddress },
+      computed: { layout: earth.layout, bestAddress, peaks },
       distribution,
       score: { name, description },
       entries: earth.layout.rows,
@@ -231,7 +238,7 @@ export class SurfaceScoring {
     const sites = earth.layout.sites.length
     let target = this.takeSpareScoreMap(bankCount, sites)
     try {
-      const { textures, histogram, bestAddress, bytes } = await prepareComputedScores(
+      const { textures, histogram, peaks, bestAddress, bytes } = await prepareComputedScores(
         device,
         earth,
         this.state.bankSize,
@@ -249,7 +256,7 @@ export class SurfaceScoring {
       const previous = this.state.scoreMap
       const previousLease = this.activeScoreLease
       this.state.scoreMap = textures
-      this.state.computed = { layout: earth.layout, bestAddress }
+      this.state.computed = { layout: earth.layout, bestAddress, peaks }
       this.activeScoreSlot = null
       this.activeScoreLease = null
       this.state.resources.bindResources()

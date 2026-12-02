@@ -33,7 +33,7 @@ function fakeScoreData(id: number) {
   }
   const data: SharedScoreData = {
     textures,
-    computed: { layout: { rows: id, sites: [] } as unknown as ScoreLayout, bestAddress: id },
+    computed: { layout: { rows: id, sites: [] } as unknown as ScoreLayout, bestAddress: id, peaks: [] },
     distribution: new ScoreDistribution(new Uint32Array(256)),
     entries: id,
     bytes: id * 1024,

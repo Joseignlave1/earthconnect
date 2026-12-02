@@ -3,6 +3,7 @@ import { resolveScoreStyle, ScoreDistribution, type ColorMode } from './score-st
 import { type Rotation, type Selection, type Vec3 } from './geometry.ts'
 import type { ScoreLayout } from '../earth-score/index.ts'
 import { type ScoreTextures } from './computed-scores.ts'
+import type { ScorePeak } from './computed-score-layout.ts'
 import type { SolarBodies, SolarFrame, SourceBody } from '../workspace/solarCamera.ts'
 import type { SolarScene, SourcePoint } from '../workspace/solarScene.ts'
 import { createSurfaceDevicePool } from './surface-device.ts'
@@ -86,7 +87,7 @@ export type RendererSettings = {
   initialPhase?: RenderPhase
 }
 
-export type ComputedSource = { layout: ScoreLayout; bestAddress: number | null }
+export type ComputedSource = { layout: ScoreLayout; bestAddress: number | null; peaks: readonly ScorePeak[] }
 export type SavedScoreSlot = {
   textures: ScoreTextures
   computed: ComputedSource

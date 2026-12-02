@@ -4,6 +4,7 @@ import type { SolarBodies, SolarFocus, SourceBody } from '../workspace/solarCame
 import type { SolarScene, SourcePoint } from '../workspace/solarScene.ts'
 import type { SharedScoreLease } from './sharedScores.ts'
 import type { Options, ScoreDescription, RenderPhase, RendererSettings, SurfaceCallbacks } from './surfaceTypes.ts'
+import type { ScoreSite } from './computed-score-layout.ts'
 import { SurfaceState } from './surfaceState.ts'
 import { viewRotation } from './surfaceView.ts'
 
@@ -64,6 +65,10 @@ export class SurfaceRenderer {
 
   get bestScoreLocation(): { latitude: number; longitude: number; score: number } | null {
     return this.state.scores.bestScoreLocation
+  }
+
+  topScoreSites(limit: number): ScoreSite[] | null {
+    return this.state.scores.topScoreSites(limit)
   }
 
   setHeroBodies(bodies: SolarBodies) {

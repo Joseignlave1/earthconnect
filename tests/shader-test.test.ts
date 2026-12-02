@@ -64,7 +64,13 @@ import {
   scoreAtPalette,
   scorePalette,
 } from '../src/shader-test/score-style.ts'
-import { computedScoreLayout } from '../src/shader-test/computed-score-layout.ts'
+import {
+  computedScoreLayout,
+  decodeScorePeaks,
+  tileCells,
+  topScoreSites,
+} from '../src/shader-test/computed-score-layout.ts'
+import { SCORE_MAX } from '../src/earth-score/scoring.ts'
 import { createLayout } from '../src/earth-score/layout.ts'
 import { parseManifest } from '../src/earth-score/manifest.ts'
 
@@ -118,6 +124,57 @@ test('GPU score tile batches honor manifest address order across texture banks',
   }
   assert.equal(lookup[0], MISSING)
   assert.throws(() => computedScoreLayout({ layout, chunks: chunks.slice(1) }, 256, 2), /invalid.*chunk layout/i)
+})
+
+// Mirrors publish_tilePeak in computed-scores.wgsl: one word per half tile.
+function peakWords(sites: number, peaks: { site: number; pixel: number; code: number }[]) {
+  const words = new Uint32Array(sites * 2)
+  for (const { site, pixel, code } of peaks) {
+    words[site * 2 + (pixel >>> 16)] = (((code + 1) << 16) | (65535 - (pixel & 65535))) >>> 0
+  }
+  return words
+}
+
+test('score peaks decode both tile halves and rank by score, keeping address order on ties', () => {
+  const words = peakWords(3, [
+    { site: 0, pixel: 10, code: 500 },
+    { site: 0, pixel: 70_000, code: 65_534 },
+    { site: 1, pixel: 65_535, code: 500 },
+    { site: 2, pixel: 0, code: 0 },
+  ])
+  assert.deepEqual(decodeScorePeaks(words), [
+    { address: 70_000, code: 65_534 },
+    { address: 10, code: 500 },
+    { address: tileCells + 65_535, code: 500 },
+    { address: 2 * tileCells, code: 0 },
+  ])
+  assert.deepEqual(decodeScorePeaks(new Uint32Array(6)), [])
+})
+
+test('top score sites map ranked peaks to cell centers, skip cells outside the grid, and honor the limit', () => {
+  const manifest = parseManifest(
+    JSON.parse(readFileSync(new URL('../compute-data/world/manifest.json', import.meta.url), 'utf8')),
+  )
+  const layout = createLayout(manifest)
+  const namib = layout.addressAt(15.55, -26.28)!
+  const atacama = layout.addressAt(-69.12, -24.62)!
+  const peaks = [
+    { address: atacama.address, code: SCORE_MAX },
+    { address: namib.address, code: 32_767 },
+  ]
+  const sites = topScoreSites(layout, peaks, 10)
+  assert.equal(sites.length, 2)
+  assert.deepEqual(sites[0], { ...atacama.center!, score: 1 })
+  assert.deepEqual(sites[1], { ...namib.center!, score: 32_767 / SCORE_MAX })
+  close(sites[1].latitude, -26.28, 0.05)
+  close(sites[1].longitude, 15.55, 0.05)
+  assert.deepEqual(topScoreSites(layout, peaks, 1), [sites[0]])
+
+  const outside = { locate: (address: number) => (address === 1 ? { center: null } : layout.locate(address)) }
+  assert.deepEqual(
+    topScoreSites(outside as Parameters<typeof topScoreSites>[0], [{ address: 1, code: SCORE_MAX }, ...peaks], 2),
+    sites,
+  )
 })
 
 test('top-score colors reserve the ramp for strong matches continuously without changing global normalization', () => {
