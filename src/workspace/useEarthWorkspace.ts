@@ -45,6 +45,11 @@ export function useEarthWorkspace(
   const runShader = useCallback<Commands['runShader']>(source => commands.current?.runShader(source), [])
   const cancelShader = useCallback(() => commands.current?.cancelShader(), [])
   const topSites = useCallback<Commands['topSites']>(limit => commands.current?.topSites(limit) ?? null, [])
+  const readCellAt = useCallback<Commands['readCellAt']>(
+    (...args) =>
+      commands.current?.readCellAt(...args) ?? Promise.reject(new Error('The Earth workspace is still starting.')),
+    [],
+  )
   const reportSourcePick = useEffectEvent((body: BodyId, point: Pick<Reference, 'latitude' | 'longitude'>) => {
     onSourcePick?.(body, point.latitude, point.longitude)
   })
@@ -68,5 +73,17 @@ export function useEarthWorkspace(
     }
   }, [canvasRef, assets, resources, initialView])
 
-  return { ...state, place, pickSourceAt, freezePoint, retry, setProjection, focus, runShader, cancelShader, topSites }
+  return {
+    ...state,
+    place,
+    pickSourceAt,
+    freezePoint,
+    retry,
+    setProjection,
+    focus,
+    runShader,
+    cancelShader,
+    topSites,
+    readCellAt,
+  }
 }

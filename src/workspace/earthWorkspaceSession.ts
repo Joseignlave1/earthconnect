@@ -2,6 +2,7 @@ import { raceAbort } from '../earth-score/abort.ts'
 import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
 import {
   freezePlanetaryShaderPoint,
+  type EarthCellValues,
   type PlanetaryShaderData,
   type PlanetaryShaderSample,
 } from '../earth-score/index.ts'
@@ -23,6 +24,8 @@ type Inspection = { latitude: number; longitude: number; score: number | null; e
 type Job = { source: string }
 /** Ranked regional peaks of the last shown run, with the assembled source that produced them. */
 export type TopSites = { source: string; sites: ScoreSite[] }
+/** Earth measurements and coverage of the cell containing a coordinate; center is null outside the grid. */
+export type CellReading = { center: { latitude: number; longitude: number } | null; values: EarthCellValues }
 type World = ReturnType<EarthWorkspaceResources['acquireWorld']>
 export type Commands = {
   place: (reference: Reference) => void
@@ -34,6 +37,7 @@ export type Commands = {
   runShader: (source: string) => void
   cancelShader: () => void
   topSites: (limit: number) => TopSites | null
+  readCellAt: (latitude: number, longitude: number, signal?: AbortSignal) => Promise<CellReading | null>
 }
 export type WorkspaceState = {
   busy: boolean
@@ -466,6 +470,15 @@ export class EarthWorkspaceSession implements Commands {
   topSites(limit: number): TopSites | null {
     const sites = this.renderer?.topScoreSites(limit)
     return sites && this.shownJob ? { source: this.shownJob.source, sites } : null
+  }
+  async readCellAt(latitude: number, longitude: number, signal?: AbortSignal): Promise<CellReading | null> {
+    const world = this.world
+    if (!world) throw new Error('The Earth dataset is still loading. Try again shortly.')
+    const earth = await raceAbort(world.loading, signal)
+    const located = earth.layout.addressAt(longitude, latitude)
+    if (!located) return null
+    const [values] = await earth.readCells([located.address], signal)
+    return values ? { center: located.center, values } : null
   }
   runShader(source: string) {
     void this.run({ source })

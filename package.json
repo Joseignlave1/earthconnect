@@ -19,7 +19,7 @@
     "export:workspace": "node scripts/export-workspace.mjs",
     "preview": "vite preview",
     "build:compute": "node scripts/build-earth-score.mjs && tsc -p tsconfig.compute.json",
-    "test:compute": "npm run fetch:assets -- world && node --test tests/earth-score/compute.test.ts",
+    "test:compute": "npm run fetch:assets -- world && node --test tests/earth-score/compute.test.ts tests/earth-score/read-cells.test.ts",
     "test:compute:gpu": "npm run build:compute && node --test tests/earth-score/decoder-worker.test.mjs && node tests/earth-score/run.mjs"
   },
   "dependencies": {
