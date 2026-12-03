@@ -21,8 +21,10 @@ import { RegisteredMemoryFile } from '@codingame/monaco-vscode-files-service-ove
 import { renderEditorPart } from '@codingame/monaco-vscode-views-service-override'
 import { editor, Uri } from 'monaco-editor'
 import { settleBestEffort } from '../bestEffort.ts'
+import { AssistantChatHost, AssistantChatInput, findAssistant, openAssistant } from './assistantChatEditor'
 import {
   EDITOR_LAYOUT_KEY as layoutKey,
+  isAssistantTab,
   loadSavedEditorLayout,
   type LayoutTab,
   type SavedEditorLayout,
@@ -44,6 +46,8 @@ type WorkbenchCallbacks = {
   onPreviewHosts: PreviewHostsChanged
   onVisiblePreviews: (fileIds: readonly string[]) => void
   takePrewarmedHost?: (fileId: string) => HTMLElement | undefined
+  /** Receives the chat tab's content host while the tab is open, and undefined once it closes. */
+  onAssistantHost?: (host: HTMLElement | undefined) => void
 }
 
 type FileEntry = {
@@ -116,6 +120,10 @@ function findPreview(group: IEditorGroup, fileId: string) {
   return group.editors.find(input => input instanceof ShaderPreviewInput && input.fileId === fileId)
 }
 
+function isAuxiliary(input: IEditorGroup['activeEditor']) {
+  return input instanceof ShaderPreviewInput || input instanceof AssistantChatInput
+}
+
 type OpenPreview = { group: IEditorGroup; input: ShaderPreviewInput }
 
 class ShaderWorkbenchSession {
@@ -128,6 +136,7 @@ class ShaderWorkbenchSession {
   private selectedId: string | undefined
   private visiblePreviews: string[] = []
   private readonly previewHosts = new Map<string, HTMLElement>()
+  private readonly assistant: AssistantChatHost
   private readonly previewGroupIds = new Map<string, number>()
   private readonly sourceGroupIds = new Map<string, number>()
 
@@ -143,6 +152,7 @@ class ShaderWorkbenchSession {
     this.parking = host.ownerDocument.createElement('div')
     this.parking.hidden = true
     host.append(this.parking)
+    this.assistant = new AssistantChatHost(this.parking, callbacks.onAssistantHost)
     this.subscriptions = [attachment]
   }
 
@@ -206,6 +216,7 @@ class ShaderWorkbenchSession {
       this.visiblePreviews = visible
       this.callbacks.onVisiblePreviews(visible)
     }
+    this.assistant.update(this.orderedGroups())
   }
 
   private editors() {
@@ -224,7 +235,9 @@ class ShaderWorkbenchSession {
     const part = this.groups.mainPart
     const ordered = part.getGroups(GroupsOrder.GRID_APPEARANCE)
     function layoutTab(input: IEditorGroup['activeEditor']): LayoutTab | undefined {
-      return input instanceof ShaderPreviewInput ? { previewFileId: input.fileId } : getFileId(input?.resource)
+      if (input instanceof ShaderPreviewInput) return { previewFileId: input.fileId }
+      if (input instanceof AssistantChatInput) return { assistant: true }
+      return getFileId(input?.resource)
     }
     const snapshot: EditorLayout = {
       layout: part.getLayout(),
@@ -337,11 +350,13 @@ class ShaderWorkbenchSession {
       }),
       this.editorService.onDidCloseEditor(event => {
         if (this.disposed || this.syncing || event.context === EditorCloseContext.MOVE) return
-        if (event.editor instanceof ShaderPreviewInput) {
-          const { fileId } = event.editor
+        if (isAuxiliary(event.editor)) {
+          // Closing the last preview or the chat reopens a source tab rather than leaving the editor empty.
+          const fileId = event.editor instanceof ShaderPreviewInput ? event.editor.fileId : this.selectedId
           queueMicrotask(() => {
             if (
               !this.disposed &&
+              fileId &&
               this.groups.mainPart.getGroups(GroupsOrder.GRID_APPEARANCE).every(group => group.isEmpty)
             ) {
               this.callbacks.onReopen(fileId)
@@ -487,6 +502,8 @@ class ShaderWorkbenchSession {
     for (const tab of previous.tabs) {
       if (typeof tab === 'string') {
         if (openIds.has(tab)) await this.open(tab, group, true)
+      } else if (isAssistantTab(tab)) {
+        if (!this.orderedGroups().some(findAssistant)) await openAssistant(group, true)
       } else if (!restoredPreviews.has(tab.previewFileId)) {
         restoredPreviews.add(tab.previewFileId)
         await this.openPreview(tab.previewFileId, group, true)
@@ -495,6 +512,8 @@ class ShaderWorkbenchSession {
     const active = previous.active
     if (typeof active === 'string') {
       if (openIds.has(active)) await this.open(active, group)
+    } else if (isAssistantTab(active)) {
+      if (findAssistant(group)) await openAssistant(group)
     } else if (active && findPreview(group, active.previewFileId)) {
       await this.openPreview(active.previewFileId, group)
     }
@@ -508,7 +527,7 @@ class ShaderWorkbenchSession {
     selectionChanged: boolean,
   ) {
     const activeGroup = this.groups.activeGroup
-    const previewActive = activeGroup.activeEditor instanceof ShaderPreviewInput
+    const previewActive = isAuxiliary(activeGroup.activeEditor)
     const target = previewActive
       ? (this.orderedGroups().find(group => group.editors.some(input => getFileId(input.resource))) ?? activeGroup)
       : activeGroup
@@ -555,6 +574,7 @@ class ShaderWorkbenchSession {
     this.previewHosts.clear()
     if (closed.length) this.callbacks.onPreviewHosts(new Map(), closed)
     this.callbacks.onVisiblePreviews([])
+    this.assistant.dispose()
     this.parking.remove()
     window.removeEventListener('pagehide', this.saveLayout)
     this.subscriptions.forEach(subscription => subscription.dispose())
@@ -580,6 +600,7 @@ class ShaderWorkbenchSession {
       focus: () => this.activeEditor()?.focus(),
       focusShader: (fileId: string) => this.focusShader(fileId),
       showPreview: (fileId: string) => this.showPreview(fileId),
+      showAssistant: () => this.showAssistant(),
       isPreviewVisible: (fileId: string) => this.visiblePreviews.includes(fileId),
       previewFileAt: (target: Node) => {
         for (const [fileId, host] of this.previewHosts) {
@@ -606,6 +627,22 @@ class ShaderWorkbenchSession {
     if (this.disposed) return
     await this.activateShader(fileId, this.groups.activeGroup)
     this.activeEditor()?.focus()
+  }
+
+  private async showAssistant() {
+    await syncQueue
+    if (this.disposed) return
+    const main = this.groups.mainPart
+    const ordered = main.getGroups(GroupsOrder.GRID_APPEARANCE)
+    const source = main.activeGroup
+    const direction = this.host.clientWidth >= 760 ? GroupDirection.RIGHT : GroupDirection.DOWN
+    const previous = this.assistant.groupId === undefined ? undefined : main.getGroup(this.assistant.groupId)
+    const group =
+      ordered.find(candidate => findAssistant(candidate)) ??
+      previous ??
+      (source.isEmpty ? source : main.addGroup(source, direction))
+    await openAssistant(group)
+    group.focus()
   }
 
   private async showPreview(fileId: string) {

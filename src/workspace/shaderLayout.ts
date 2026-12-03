@@ -1,6 +1,8 @@
 export const EDITOR_LAYOUT_KEY = 'earth-connect-wgsl-editor-layout'
 
-export type LayoutTab = string | { previewFileId: string }
+export type PreviewLayoutTab = { previewFileId: string }
+export type AssistantLayoutTab = { assistant: true }
+export type LayoutTab = string | PreviewLayoutTab | AssistantLayoutTab
 
 export type SavedGroupLayout = {
   orientation: 0 | 1
@@ -15,10 +17,19 @@ export type SavedEditorLayout = {
 
 type StoredGroup = { tabs?: (LayoutTab | null)[]; active?: LayoutTab | null; files?: string[] }
 
+export function isPreviewTab(tab: LayoutTab | undefined): tab is PreviewLayoutTab {
+  return typeof tab === 'object' && 'previewFileId' in tab
+}
+
+export function isAssistantTab(tab: LayoutTab | undefined): tab is AssistantLayoutTab {
+  return typeof tab === 'object' && 'assistant' in tab
+}
+
 function isLayoutTab(tab: unknown): tab is LayoutTab {
+  if (typeof tab === 'string') return true
+  if (typeof tab !== 'object' || tab === null) return false
   return (
-    typeof tab === 'string' ||
-    (typeof tab === 'object' && tab !== null && 'previewFileId' in tab && typeof tab.previewFileId === 'string')
+    ('previewFileId' in tab && typeof tab.previewFileId === 'string') || ('assistant' in tab && tab.assistant === true)
   )
 }
 
@@ -81,7 +92,7 @@ export function initialPreviewFileId(files: readonly { id: string }[], activeFil
   if (!saved) return valid.has(activeFileId) ? activeFileId : undefined
   if (saved.addPreview) return valid.has(activeFileId) ? activeFileId : undefined
   for (const group of saved.snapshot.groups) {
-    if (group.active && typeof group.active === 'object' && valid.has(group.active.previewFileId)) {
+    if (isPreviewTab(group.active) && valid.has(group.active.previewFileId)) {
       return group.active.previewFileId
     }
   }

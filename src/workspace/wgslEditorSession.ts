@@ -50,6 +50,8 @@ export type WgslEditorProps = {
   onInserted?: (id: number) => void
   /** Receives the layout's preview commands once it is ready, and null when it is disposed. */
   onWorkbench?: (commands: WorkbenchCommands | null) => void
+  /** Receives the assistant chat tab's content host while that tab is open. */
+  onAssistantHost?: (host: HTMLElement | undefined) => void
   diagnostics?: readonly WgslDiagnostic[]
   prelude?: string
   label?: string
@@ -186,6 +188,9 @@ export class WgslEditorSession {
         if (!this.controller.signal.aborted) this.getProps().onVisiblePreviews(ids)
       },
       takePrewarmedHost: id => (this.controller.signal.aborted ? undefined : this.getProps().takePrewarmedHost?.(id)),
+      onAssistantHost: host => {
+        if (!this.controller.signal.aborted || !host) this.getProps().onAssistantHost?.(host)
+      },
     }
   }
 
@@ -205,6 +210,7 @@ export class WgslEditorSession {
       onReopenFile: id => this.getProps().onReopenFile(id),
       onToggleVim: () => this.getProps().onToggleVim(),
       onShowPreview: id => bench.showPreview(id),
+      onOpenAssistant: () => bench.showAssistant(),
       onRevealSource: async id => {
         if (this.getProps().modelFiles.find(file => file.id === id)?.closed) this.getProps().onReopenFile(id)
         await bench.focusShader(id)

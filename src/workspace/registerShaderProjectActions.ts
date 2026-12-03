@@ -1,4 +1,6 @@
 import { getService, IContextKeyService, IEditorGroupsService, IQuickInputService } from '@codingame/monaco-vscode-api'
+import { Codicon } from '@codingame/monaco-vscode-api/vscode/vs/base/common/codicons'
+import { KeyCode, KeyMod } from '@codingame/monaco-vscode-api/vscode/vs/base/common/keyCodes'
 import { URI } from '@codingame/monaco-vscode-api/vscode/vs/base/common/uri'
 import { DisposableStore } from '@codingame/monaco-vscode-api/vscode/vs/base/common/lifecycle'
 import { MenuId, MenuRegistry } from '@codingame/monaco-vscode-api/vscode/vs/platform/actions/common/actions'
@@ -7,6 +9,11 @@ import {
   type ICommandHandler,
 } from '@codingame/monaco-vscode-api/vscode/vs/platform/commands/common/commands'
 import { ContextKeyExpr } from '@codingame/monaco-vscode-api/vscode/vs/platform/contextkey/common/contextkey'
+import {
+  KeybindingWeight,
+  KeybindingsRegistry,
+} from '@codingame/monaco-vscode-api/vscode/vs/platform/keybinding/common/keybindingsRegistry'
+import { assistantChatScheme } from './assistantChatEditor'
 import type { ShaderFile, ShaderFileKind } from './shaderProject'
 import { getPreviewFileId, shaderPreviewScheme } from './shaderPreviewEditor'
 import { getFileId } from './shaderWorkbench'
@@ -21,11 +28,13 @@ type ProjectActions = {
   onToggleVim: () => void
   onShowPreview: (id: string) => Promise<void>
   onRevealSource: (id: string) => Promise<void>
+  onOpenAssistant: () => Promise<void>
 }
 
 const editorIsWgsl = ContextKeyExpr.equals('resourceLangId', wgslLanguageId)
 const editorIsPreview = ContextKeyExpr.equals('resourceScheme', shaderPreviewScheme)
-const editorIsProject = ContextKeyExpr.or(editorIsWgsl, editorIsPreview)
+const editorIsAssistant = ContextKeyExpr.equals('resourceScheme', assistantChatScheme)
+const editorIsProject = ContextKeyExpr.or(editorIsWgsl, editorIsPreview, editorIsAssistant)
 const vimKey = 'earthWgsl.vimEnabled'
 const closedFilesKey = 'earthWgsl.hasClosedFiles'
 
@@ -42,6 +51,27 @@ function resourceForAction(groups: IEditorGroupsService, resource: unknown, comm
   if (groupId !== undefined && editorIndex === undefined) return group?.activeEditor?.resource
   if (URI.isUri(resource)) return resource
   return editorIndex === undefined ? group?.activeEditor?.resource : group?.getEditorByIndex(editorIndex)?.resource
+}
+
+function registerOpenAssistant(store: DisposableStore, open: () => Promise<void>) {
+  const command = { id: 'earthWgsl.openAssistant', title: 'Open Assistant', icon: Codicon.sparkle }
+  store.add(CommandsRegistry.registerCommand(command.id, open))
+  store.add(
+    MenuRegistry.appendMenuItem(MenuId.EditorTitle, {
+      command,
+      when: ContextKeyExpr.and(editorIsProject, editorIsAssistant.negate()),
+      group: 'navigation',
+      order: 10,
+    }),
+  )
+  store.add(MenuRegistry.appendMenuItem(MenuId.CommandPalette, { command, group: '2_wgsl' }))
+  store.add(
+    KeybindingsRegistry.registerKeybindingRule({
+      id: command.id,
+      primary: KeyMod.CtrlCmd | KeyMod.Alt | KeyCode.KeyI,
+      weight: KeybindingWeight.WorkbenchContrib,
+    }),
+  )
 }
 
 export async function registerShaderProjectActions(project: ProjectActions) {
@@ -120,6 +150,7 @@ export async function registerShaderProjectActions(project: ProjectActions) {
     store.add(MenuRegistry.appendMenuItem(menu, { command: showPreview, when: editorIsWgsl, group: '2_wgsl' }))
     store.add(MenuRegistry.appendMenuItem(menu, { command: revealSource, when: editorIsPreview, group: '2_wgsl' }))
   }
+  registerOpenAssistant(store, project.onOpenAssistant)
   store.add(
     MenuRegistry.appendMenuItem(MenuId.EditorContext, {
       command: showPreview,

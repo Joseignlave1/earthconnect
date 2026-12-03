@@ -30,6 +30,7 @@ import { initialPreviewFileId } from './shaderLayout.ts'
 import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 import { SkyScene, type SceneRun } from './sharedSkyScene.tsx'
 import type { PreviewControl } from './assistantToolHost.ts'
+import { AssistantChat } from '../assistant/chat/AssistantChat.tsx'
 import { useAssistantToolHost } from './useAssistantToolHost.ts'
 import './SharedSkyWorkspace.css'
 
@@ -510,6 +511,7 @@ export default function SharedSkyWorkspace({
   onReady,
 }: WorkspaceProps) {
   const [workbenchFailed, setWorkbenchFailed] = useState(false)
+  const [assistantHost, setAssistantHost] = useState<HTMLElement>()
   const projectFiles = useShaderProjectFiles(initialProject, onProjectChange)
   const {
     project,
@@ -599,12 +601,14 @@ export default function SharedSkyWorkspace({
         insertion={previews.insertion}
         onInserted={previews.clearInsertion}
         onWorkbench={assistant.onWorkbench}
+        onAssistantHost={setAssistantHost}
       />
       {workbenchFailed
         ? renderPreview(activeFile)
         : [...previewHosts.hosts].map(([fileId, host]) =>
             previewHosts.startedPreviews.has(fileId) ? createPortal(renderPreview(fileId), host, fileId) : null,
           )}
+      {assistantHost && !workbenchFailed ? createPortal(<AssistantChat />, assistantHost) : null}
     </main>
   )
 }
