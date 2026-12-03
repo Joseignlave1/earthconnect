@@ -11,6 +11,16 @@ import {
 import type { PackHandle } from './virtual-tiles.ts'
 
 export { Av1Height10Decoder, HeightToNormalEncoder, warmHeightPipelines, type DecodedHeight10 } from './ecv3Decoders.ts'
+export {
+  ECV3_FLAG_RIESZ8,
+  ECV3_FLAG_RIESZ_RESIDUAL,
+  isEcv3RieszResidual,
+  isEcv3RieszTile,
+  RieszToNormalEncoder,
+  unpackEcv3RieszParams,
+  warmRieszPipelines,
+  type RieszNormalParams,
+} from './ecv3RieszEncoder.ts'
 export { Ecv3EdgeWarmer, ecv3ChunkRangeUrl, ecv3WarmChunksUrl, readEcv3PackRange, type Ecv3RangeFetchOptions }
 
 export const ECV3_MAGIC = 0x33564345 // 'ECV3' little-endian

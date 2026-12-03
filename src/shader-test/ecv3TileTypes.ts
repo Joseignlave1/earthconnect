@@ -3,7 +3,10 @@ import {
   decodeEcv3Bitmap,
   decodeEcv3DualAlbedo,
   decodeEcv3DualBitmaps,
+  ecv3TileKey,
   isEcv3GrayscaleAlbedo,
+  isEcv3RieszResidual,
+  unpackEcv3RieszParams,
   type DecodedHeight10,
   type Ecv3Pack,
   type Ecv3Template,
@@ -20,11 +23,178 @@ export type DecodedAlbedo = {
   fallback?: () => Promise<{ bitmap: ImageBitmap; alphaBitmap?: ImageBitmap }>
 }
 export type DecodedHeight = { kind: 'height'; image: DecodedHeight10 | ImageBitmap }
-export type DecodedTile = DecodedAlbedo | DecodedHeight
+export type DecodedRiesz = {
+  kind: 'riesz'
+  image: ImageBitmap | VideoFrame
+  fallback?: () => Promise<ImageBitmap>
+}
+export type DecodedTile = DecodedAlbedo | DecodedHeight | DecodedRiesz
 
 export function closeDecodedTile(tile: DecodedTile) {
   if ('close' in tile.image) tile.image.close()
   if (tile.kind === 'albedo') tile.alphaImage?.close()
+}
+
+export async function decodeEcv3RieszTile(
+  tpl: Ecv3Template,
+  bytes: Uint8Array,
+  decoder: Av1OpaqueAlbedoDecoder | null,
+  request: Ecv3DecodeRequest,
+): Promise<DecodedRiesz | null> {
+  const decoded = await decodeEcv3Albedo(tpl, bytes, decoder, request)
+  if (!decoded) return null
+  return 'frame' in decoded
+    ? {
+        kind: 'riesz',
+        image: decoded.frame,
+        fallback: () => decodeEcv3Bitmap(tpl, bytes),
+      }
+    : { kind: 'riesz', image: decoded.bitmap }
+}
+
+/** Ensure every Riesz residual tile in `queue` has its missing ancestors demanded with higher priority. */
+export function expandEcv3RieszAncestors<B extends string>(
+  bodies: Record<B, Ecv3BodyState>,
+  normalSlots: readonly (Ecv3TileSlot<B> | null)[],
+  frameCounter: number,
+  demand: Set<string>,
+  queue: Ecv3TileJob<B>[],
+) {
+  if (queue.length === 0) return
+  const queuedByKey = new Map<string, Ecv3TileJob<B>>()
+  for (const job of queue) queuedByKey.set(`${job.body}:${job.key}`, job)
+  const initialLen = queue.length
+  let added = false
+  for (let i = 0; i < initialLen; i++) {
+    const child = queue[i]
+    if (child.kind !== 1 || child.level <= 0) continue
+    const state = bodies[child.body]
+    let entry = state.index.get(child.key)
+    let curLevel = child.level
+    let curTx = child.tx
+    let curTy = child.ty
+    let depth = 0
+    while (entry && isEcv3RieszResidual(entry) && curLevel > 0) {
+      curLevel--
+      curTx >>= 1
+      curTy >>= 1
+      depth++
+      const pKey = ecv3TileKey(1, curLevel, curTx, curTy)
+      const pEntry = state.index.get(pKey)
+      if (!pEntry) break
+      const demandId = `${child.body}:${pKey}`
+      demand.add(demandId)
+      const residentSlot = state.residentNormal.get(pKey)
+      if (residentSlot !== undefined) {
+        const slot = normalSlots[residentSlot]
+        if (slot) slot.lastUsed = frameCounter
+        break
+      }
+      const targetPriority = child.priority - 0.01 * depth
+      const existing = queuedByKey.get(demandId)
+      if (existing) {
+        if (targetPriority < existing.priority) existing.priority = targetPriority
+      } else {
+        const ancestorJob: Ecv3TileJob<B> = {
+          body: child.body,
+          kind: 1,
+          key: pKey,
+          level: curLevel,
+          tx: curTx,
+          ty: curTy,
+          priority: targetPriority,
+        }
+        queue.push(ancestorJob)
+        queuedByKey.set(demandId, ancestorJob)
+        added = true
+      }
+      entry = pEntry
+    }
+  }
+  if (added) queue.sort((a, b) => a.priority - b.priority)
+}
+
+export function isWaitingOnEcv3RieszParent<B extends string>(
+  bodies: Record<B, Ecv3BodyState>,
+  item: { job: Ecv3TileJob<B>; entry: Ecv3TileEntry; tile: DecodedTile },
+): boolean {
+  if (item.tile.kind !== 'riesz' || !isEcv3RieszResidual(item.entry) || item.job.level <= 0) return false
+  const state = bodies[item.job.body]
+  const pKey = ecv3TileKey(1, item.job.level - 1, item.job.tx >> 1, item.job.ty >> 1)
+  return state.index.has(pKey) && !state.residentNormal.has(pKey)
+}
+
+export function createEcv3BodyStates<B extends string>(
+  cfg: Ecv3TileCacheConfig<B>,
+  createPageTable: (
+    body: B,
+  ) => Pick<
+    Ecv3BodyState,
+    'pageTexture' | 'pageData' | 'pageAlbedoView' | 'pageNormalView' | 'pageDirty' | 'pagePaintLevel'
+  >,
+): Record<B, Ecv3BodyState> {
+  const bodies = {} as Record<B, Ecv3BodyState>
+  for (const body of cfg.bodies) {
+    bodies[body] = {
+      packs: Array(cfg.packCount).fill(null),
+      loadingPacks: new Set(),
+      failedPacks: new Set(),
+      index: new Map(),
+      residentAlbedo: new Map(),
+      residentNormal: new Map(),
+      inFlight: new Set(),
+      ...createPageTable(body),
+      viewMaxLevel: cfg.levelCount - 1,
+      indexed: false,
+      indexRevision: 0,
+      lastEye: null,
+      lastMpp: Infinity,
+    }
+  }
+  return bodies
+}
+
+export function makeEcv3FallbackDecoder(tile: DecodedAlbedo | DecodedRiesz): (() => Promise<DecodedTile>) | null {
+  if (tile.kind === 'albedo') {
+    const fb = tile.fallback
+    if (!fb) return null
+    const gs = tile.grayscale
+    return async () => {
+      const { bitmap: image, alphaBitmap: alphaImage } = await fb()
+      return { kind: 'albedo', image, alphaImage, grayscale: gs }
+    }
+  }
+  const fb = tile.fallback
+  if (!fb) return null
+  return async () => ({ kind: 'riesz', image: await fb() })
+}
+
+export function buildEcv3RieszUploadOpts<B extends string>(
+  job: Ecv3TileJob<B>,
+  entry: Ecv3TileEntry,
+  state: Ecv3BodyState,
+  cfg: { baseCols: number; baseRows: number; levelCount: number; radiusMeters: number },
+) {
+  const { scale, nzPower } = unpackEcv3RieszParams(entry.aux)
+  const residual = isEcv3RieszResidual(entry) && job.level > 0
+  const parentKey = residual ? ecv3TileKey(1, job.level - 1, job.tx >> 1, job.ty >> 1) : null
+  const parentNormalSlot = parentKey !== null ? (state.residentNormal.get(parentKey) ?? -1) : -1
+  const hasParent = residual && parentNormalSlot >= 0
+  return {
+    scale,
+    nzPower: hasParent ? nzPower : 0,
+    radiusMeters: cfg.radiusMeters,
+    cols: cfg.baseCols << job.level,
+    rows: cfg.baseRows << job.level,
+    tx: job.tx,
+    ty: job.ty,
+    hasParent,
+    body: job.body,
+    key: job.key,
+    parentKey,
+    parentNormalSlot,
+    isNonLeaf: job.level < cfg.levelCount - 1,
+  }
 }
 
 export async function decodeEcv3AlbedoTile(

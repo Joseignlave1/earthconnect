@@ -7,6 +7,7 @@ export {
   warmHeightPipelines,
   type HeightNormalParams,
 } from './ecv3GpuEncoders.ts'
+export { RieszToNormalEncoder, warmRieszPipelines, type RieszNormalParams } from './ecv3RieszEncoder.ts'
 
 export type DecodedHeight10 = {
   yPlane: Uint8Array<ArrayBuffer>
