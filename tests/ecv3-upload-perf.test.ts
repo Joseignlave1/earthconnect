@@ -2,7 +2,15 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import test, { type TestContext } from 'node:test'
-import { decodeEcv3Albedo, isEcv3OpaqueAv1, type Ecv3Template } from '../src/shader-test/ecv3.ts'
+import {
+  decodeEcv3Albedo,
+  decodeEcv3DualAlbedo,
+  ecv3DualAlphaTemplateId,
+  isEcv3GrayscaleAlbedo,
+  isEcv3OpaqueAv1,
+  parseDualObuPayload,
+  type Ecv3Template,
+} from '../src/shader-test/ecv3.ts'
 import { Av1OpaqueAlbedoDecoder } from '../src/shader-test/ecv3Decoders.ts'
 import type { Ecv3BodyState, Ecv3TileSlot } from '../src/shader-test/ecv3TileTypes.ts'
 import { GpuWorkScheduler } from '../src/shader-test/gpuWorkScheduler.ts'
@@ -421,5 +429,94 @@ test('a rejected external image closes the frame before any GPU commands are rec
   const batch = { unitIndex: 0, getEncoder: () => assert.fail('failed copy must not start encoding') }
   assert.equal(pool.uploadAlbedoSlot(batch, 0, frame, false), false)
   assert.deepEqual(events, ['albedo input:0', 'closed frame'])
+  pool.destroy(bodies)
+})
+
+test('ECV3 v2 templates, dual-OBU decoding, rectangular albedo compositing, and sub-res height uploads work', async t => {
+  assert.equal(isEcv3OpaqueAv1(opaqueTemplate(4)), true)
+  assert.equal(isEcv3OpaqueAv1(opaqueTemplate(5)), true)
+  assert.equal(isEcv3OpaqueAv1(opaqueTemplate(8)), true)
+  assert.equal(isEcv3OpaqueAv1(opaqueTemplate(9)), true)
+  assert.equal(isEcv3OpaqueAv1(opaqueTemplate(7)), false)
+  assert.equal(isEcv3OpaqueAv1(opaqueTemplate(15)), false)
+  assert.equal(isEcv3OpaqueAv1(opaqueTemplate(19)), false)
+  assert.equal(isEcv3GrayscaleAlbedo(opaqueTemplate(4)), true)
+  assert.equal(isEcv3GrayscaleAlbedo(opaqueTemplate(5)), false)
+  assert.equal(ecv3DualAlphaTemplateId(1 | (4 << 4)), 4)
+
+  const dualBytes = new Uint8Array(4 + 3 + 2)
+  new DataView(dualBytes.buffer).setUint32(0, 3, true)
+  dualBytes.set([11, 22, 33], 4)
+  dualBytes.set([44, 55], 7)
+  const parsed = parseDualObuPayload(dualBytes)
+  assert.ok(parsed)
+  assert.deepEqual(Array.from(parsed.rgb), [11, 22, 33])
+  assert.deepEqual(Array.from(parsed.alpha), [44, 55])
+  assert.equal(parseDualObuPayload(new Uint8Array(4)), null)
+
+  const closed: number[] = []
+  class RectDecoder {
+    state = 'configured'
+    output: (frame: object) => void
+    private queued: { timestamp: number; data: Uint8Array }[] = []
+    constructor({ output }: { output: (frame: object) => void }) {
+      this.output = output
+    }
+    configure() {}
+    decode({ init }: { init: { timestamp: number; data: Uint8Array } }) {
+      this.queued.push(init)
+    }
+    async flush() {
+      for (const { timestamp, data } of this.queued.splice(0)) {
+        const marker = data[0]
+        this.output({ timestamp, marker, displayWidth: 256, displayHeight: 512, close: () => closed.push(marker) })
+      }
+    }
+    close() {
+      this.state = 'closed'
+    }
+  }
+  stubGlobal(t, 'VideoDecoder', RectDecoder)
+  stubGlobal(
+    t,
+    'EncodedVideoChunk',
+    class {
+      readonly init: EncodedVideoChunkInit
+      constructor(init: EncodedVideoChunkInit) {
+        this.init = init
+      }
+    },
+  )
+  const decoder = new Av1OpaqueAlbedoDecoder()
+  const signal = new AbortController().signal
+  const dual = await decodeEcv3DualAlbedo(opaqueTemplate(5), opaqueTemplate(4), dualBytes, decoder, {
+    signal,
+    priority: 0,
+    isStale: () => false,
+  })
+  assert.ok(dual && 'frame' in dual)
+  assert.equal((dual.frame as unknown as { marker: number }).marker, 11)
+  assert.equal((dual.alphaFrame as unknown as { marker: number }).marker, 44)
+
+  const { device, events } = fakeGpu(t, true)
+  const { pool, bodies } = makePool(device)
+  pool.ensureAllocated(bodies, 2, () => undefined)
+  events.length = 0
+  const batch = { unitIndex: 0, getEncoder: () => device.createCommandEncoder() }
+  assert.equal(pool.uploadAlbedoSlot(batch, 0, dual.frame, false, dual.alphaFrame), true)
+  assert.deepEqual(closed, [11, 44])
+  assert.ok(events.includes('ECV3 albedo composite'))
+  assert.ok(events.includes('ECV3 tile mipmaps'))
+
+  // Sub-resolution 256x256 height upload
+  events.length = 0
+  pool.uploadNormalSlot(
+    batch,
+    1,
+    { yPlane: new Uint8Array(512 * 256), bytesPerRow: 512, maxVal: 1023, width: 256, height: 256 },
+    { spanM: 320, radiusMeters: 6_371_008.8, relief: 2.6, cols: 32, rows: 16, ty: 4 },
+  )
+  assert.ok(events.includes('ECV3 height-to-normal'))
+  decoder.destroy()
   pool.destroy(bodies)
 })

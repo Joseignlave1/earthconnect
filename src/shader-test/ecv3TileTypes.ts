@@ -1,5 +1,64 @@
-import type { Ecv3Pack, Ecv3TileEntry } from './ecv3.ts'
+import {
+  decodeEcv3Albedo,
+  decodeEcv3Bitmap,
+  decodeEcv3DualAlbedo,
+  decodeEcv3DualBitmaps,
+  isEcv3GrayscaleAlbedo,
+  type DecodedHeight10,
+  type Ecv3Pack,
+  type Ecv3Template,
+  type Ecv3TileEntry,
+} from './ecv3.ts'
+import type { Av1OpaqueAlbedoDecoder, Ecv3DecodeRequest } from './ecv3Decoders.ts'
 import type { TilePageDirty, TileVec3 } from './virtual-tiles.ts'
+
+export type DecodedAlbedo = {
+  kind: 'albedo'
+  image: ImageBitmap | VideoFrame
+  alphaImage?: ImageBitmap | VideoFrame
+  grayscale: boolean
+  fallback?: () => Promise<{ bitmap: ImageBitmap; alphaBitmap?: ImageBitmap }>
+}
+export type DecodedHeight = { kind: 'height'; image: DecodedHeight10 | ImageBitmap }
+export type DecodedTile = DecodedAlbedo | DecodedHeight
+
+export function closeDecodedTile(tile: DecodedTile) {
+  if ('close' in tile.image) tile.image.close()
+  if (tile.kind === 'albedo') tile.alphaImage?.close()
+}
+
+export async function decodeEcv3AlbedoTile(
+  tpl: Ecv3Template,
+  alphaTpl: Ecv3Template | undefined,
+  bytes: Uint8Array,
+  decoder: Av1OpaqueAlbedoDecoder | null,
+  request: Ecv3DecodeRequest,
+): Promise<DecodedAlbedo | null> {
+  if (alphaTpl) {
+    const dual = await decodeEcv3DualAlbedo(tpl, alphaTpl, bytes, decoder, request)
+    if (!dual) return null
+    return 'frame' in dual
+      ? {
+          kind: 'albedo',
+          image: dual.frame,
+          alphaImage: dual.alphaFrame,
+          grayscale: false,
+          fallback: () => decodeEcv3DualBitmaps(tpl, alphaTpl, bytes),
+        }
+      : { kind: 'albedo', image: dual.bitmap, alphaImage: dual.alphaBitmap, grayscale: false }
+  }
+  const albedo = await decodeEcv3Albedo(tpl, bytes, decoder, request)
+  if (!albedo) return null
+  const grayscale = isEcv3GrayscaleAlbedo(tpl)
+  return 'frame' in albedo
+    ? {
+        kind: 'albedo',
+        image: albedo.frame,
+        grayscale,
+        fallback: async () => ({ bitmap: await decodeEcv3Bitmap(tpl, bytes) }),
+      }
+    : { kind: 'albedo', image: albedo.bitmap, grayscale }
+}
 
 export type Ecv3TileLoupe = { lon: number; lat: number; zoom: number }
 export type Ecv3RayHit = { lon: number; lat: number; cosIncidence: number }

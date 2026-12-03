@@ -296,6 +296,25 @@ test('CDN worker serves ecp1/ range requests with CORS and exact caching without
     // Exact range only — no 256 KiB ECV3 slab expansion.
     assert.deepEqual(seenRanges, [{ offset: 65536, length: 65536 }])
     assert.equal(cacheStore.size, 1)
+
+    // Verify ecv3-v2/ namespace routes through the ECV3 handler with slab caching.
+    const v2Key = 'ecv3-v2/earth/earth-ecv3-p000.ecv3'
+    const v2Bucket = {
+      ...bucket,
+      head: async (key: string) => (key === v2Key ? { size: bytes.length, httpEtag: '"v2"' } : null),
+      get: async (key: string, opts?: { range?: { offset: number; length?: number } }) =>
+        key === v2Key ? bucket.get('ecp1/moon-1km.ecp1', opts) : null,
+    }
+    const v2Res = await worker.fetch(
+      new Request(`https://earth-connect-assets.pages.dev/${v2Key}?v=e2h&r=65536-65536`),
+      { EARTH_ASSETS: v2Bucket },
+      ctx,
+    )
+    assert.equal(v2Res.status, 200)
+    assert.equal((await v2Res.arrayBuffer()).byteLength, 65536)
+    await Promise.all(pending)
+    // ECV3 slab expansion reads from offset 0 (256 KiB slab) and caches all aligned chunks.
+    assert.equal(seenRanges.at(-1)?.offset, 0)
   } finally {
     g.caches = origCaches
   }

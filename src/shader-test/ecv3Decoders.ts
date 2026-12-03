@@ -1,31 +1,41 @@
-import { getPipelineCompileQueue, type DeferredComputePipeline } from './pipeline-queue.ts'
-import { VIRTUAL_TILE_GUTTER, VIRTUAL_TILE_INNER, VIRTUAL_TILE_SIZE } from './virtual-tiles.ts'
+import { VIRTUAL_TILE_SIZE } from './virtual-tiles.ts'
+
+export {
+  AlbedoTileCompositor,
+  HeightToNormalEncoder,
+  warmAlbedoCompositePipeline,
+  warmHeightPipelines,
+  type HeightNormalParams,
+} from './ecv3GpuEncoders.ts'
 
 export type DecodedHeight10 = {
   yPlane: Uint8Array<ArrayBuffer>
   bytesPerRow: number
   maxVal: number
+  width?: number
+  height?: number
 }
 
 function height10Plane(
   buffer: ArrayBuffer,
   { stride, offset }: PlaneLayout,
-  tileSize: number,
+  width: number,
+  height: number,
   format: string,
 ): DecodedHeight10 {
   const maxVal = format === 'P010' ? 65472 : 1023
-  const rowBytes = tileSize * 2
-  if (stride >= rowBytes && stride % 256 === 0) {
+  const rowBytes = width * 2
+  if (stride >= rowBytes && stride % 256 === 0 && offset + stride * height <= buffer.byteLength) {
     // Zero-copy view over the decoded buffer when stride is already 256B-aligned.
-    return { yPlane: new Uint8Array(buffer, offset, stride * tileSize), bytesPerRow: stride, maxVal }
+    return { yPlane: new Uint8Array(buffer, offset, stride * height), bytesPerRow: stride, maxVal, width, height }
   }
   const alignedStride = Math.ceil(rowBytes / 256) * 256
-  const owned = new Uint8Array(alignedStride * tileSize)
+  const owned = new Uint8Array(alignedStride * height)
   const src = new Uint8Array(buffer)
-  for (let y = 0; y < tileSize; y++) {
+  for (let y = 0; y < height; y++) {
     owned.set(src.subarray(offset + y * stride, offset + y * stride + rowBytes), y * alignedStride)
   }
-  return { yPlane: owned, bytesPerRow: alignedStride, maxVal }
+  return { yPlane: owned, bytesPerRow: alignedStride, maxVal, width, height }
 }
 
 const MAX_AV1_BATCH = 4
@@ -138,10 +148,12 @@ class SingleAv1Height10Decoder {
     let decoded: DecodedHeight10 | null = null
     try {
       const format = frame.format ?? ''
+      const width = Math.min(this.tileSize, frame.displayWidth || this.tileSize)
+      const height = Math.min(this.tileSize, frame.displayHeight || this.tileSize)
       const buf = new ArrayBuffer(frame.allocationSize())
       const layout = await frame.copyTo(buf)
-      if (!this.destroyed && !entry.job.signal.aborted && layout.length > 0) {
-        decoded = height10Plane(buf, layout[0], this.tileSize, format)
+      if (!this.destroyed && !entry.job.signal.aborted && layout.length > 0 && width > 0 && height > 0) {
+        decoded = height10Plane(buf, layout[0], width, height, format)
       }
     } catch {
       // Fall back to 8-bit AVIF decode on transient copyTo error.
@@ -377,8 +389,10 @@ export class Av1OpaqueAlbedoDecoder {
       !job ||
       this.destroyed ||
       obsoleteAlbedoJob(job) ||
-      frame.displayWidth !== this.tileSize ||
-      frame.displayHeight !== this.tileSize
+      frame.displayWidth <= 0 ||
+      frame.displayHeight <= 0 ||
+      frame.displayWidth > this.tileSize ||
+      frame.displayHeight > this.tileSize
     ) {
       frame.close()
       job?.resolve(null)
@@ -433,223 +447,5 @@ export class Av1OpaqueAlbedoDecoder {
     for (const job of this.pending.splice(0)) job.resolve(null)
     this.settleInFlight()
     this.closeDecoder()
-  }
-}
-
-const heightToNormalWgsl = (sampleType: 'u32' | 'f32') => /* wgsl */ `
-struct HeightNormalParams {
-  relief: f32,
-  dyM: f32,
-  dxEqM: f32,
-  latTopRad: f32,
-  dLatPerPx: f32,
-  tileSize: u32,
-  spanM: f32,
-  invMaxVal: f32,
-}
-
-@group(0) @binding(0) var height: texture_2d<${sampleType}>;
-@group(0) @binding(1) var outNormal: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(2) var<uniform> p: HeightNormalParams;
-
-// 5x5 Gaussian-derivative kernel (wSmooth=[1,4,6,4,1]/16, wDeriv=[-1,-2,0,2,1]/8 => scale 1/128).
-// Fits strictly within GUTTER=2 for all inner pixels [2..509] (zero tile seams).
-// Each 8x8 workgroup stages a 12x12 shared-memory apron once, cutting global loads from 25/px to ~2.25/px.
-const W_SMOOTH = array<f32, 5>(1.0, 4.0, 6.0, 4.0, 1.0);
-const W_DERIV  = array<f32, 5>(-1.0, -2.0, 0.0, 2.0, 1.0);
-
-var<workgroup> tileH: array<f32, 144>;
-
-@compute @workgroup_size(8, 8)
-fn main(
-  @builtin(global_invocation_id) gid: vec3u,
-  @builtin(workgroup_id) wgId: vec3u,
-  @builtin(local_invocation_id) lid: vec3u,
-  @builtin(local_invocation_index) localIdx: u32,
-) {
-  let sizeI = i32(p.tileSize);
-  let maxI = sizeI - 1;
-  let base = vec2i(wgId.xy) * 8 - vec2i(2);
-  for (var idx = localIdx; idx < 144u; idx = idx + 64u) {
-    let lx = i32(idx % 12u);
-    let ly = i32(idx / 12u);
-    let pos = clamp(base + vec2i(lx, ly), vec2i(0), vec2i(maxI));
-    tileH[idx] = f32(textureLoad(height, pos, 0).r) * p.invMaxVal * p.spanM;
-  }
-  workgroupBarrier();
-
-  let x = i32(gid.x);
-  let y = i32(gid.y);
-  if (x >= sizeI || y >= sizeI) { return; }
-
-  let cx = i32(lid.x) + 2;
-  let cy = i32(lid.y) + 2;
-  var gx = 0.0;
-  var gy = 0.0;
-  for (var dy = -2; dy <= 2; dy++) {
-    let wsY = W_SMOOTH[dy + 2];
-    let wdY = W_DERIV[dy + 2];
-    let rowBase = (cy + dy) * 12 + cx;
-    for (var dx = -2; dx <= 2; dx++) {
-      let h = tileH[rowBase + dx];
-      gx += h * W_DERIV[dx + 2] * wsY;
-      gy += h * W_SMOOTH[dx + 2] * wdY;
-    }
-  }
-  let dhEast  = gx * 0.0078125 * p.relief;
-  let dhSouth = gy * 0.0078125 * p.relief;
-
-  let lat = p.latTopRad - (f32(y) + 0.5) * p.dLatPerPx;
-  let dxM = max(p.dxEqM * max(cos(lat), 0.02), 1.0);
-  let dyM = max(p.dyM, 1.0);
-
-  let tn = normalize(vec3f(-dhEast / dxM, dhSouth / dyM, 1.0));
-  textureStore(outNormal, vec2i(x, y), vec4f(tn.x * 0.5 + 0.5, tn.y * 0.5 + 0.5, max(0.0, tn.z), 1.0));
-}
-`
-
-type DeferredHeightPipelines = { u16: DeferredComputePipeline; bitmap: DeferredComputePipeline }
-const deferredHeightPipelinesCache = new WeakMap<GPUDevice, DeferredHeightPipelines>()
-
-/** Queue async compilation of the two ECV3 height-to-normal pipelines before the first tile arrives. */
-export function warmHeightPipelines(device: GPUDevice): DeferredHeightPipelines {
-  let handles = deferredHeightPipelinesCache.get(device)
-  if (!handles) {
-    const queue = getPipelineCompileQueue(device)
-    const reg = (order: number, label: string, sampleType: 'u32' | 'f32') =>
-      queue.registerCompute(order, () => ({
-        label,
-        layout: 'auto',
-        compute: {
-          module: device.createShaderModule({ label, code: heightToNormalWgsl(sampleType) }),
-          entryPoint: 'main',
-        },
-      }))
-    handles = {
-      u16: reg(16, 'ECV3 height10 to normal', 'u32'),
-      bitmap: reg(72, 'ECV3 bitmap height to normal', 'f32'),
-    }
-    deferredHeightPipelinesCache.set(device, handles)
-  }
-  return handles
-}
-
-export type HeightNormalParams = {
-  spanM: number
-  relief: number
-  radiusMeters: number
-  cols: number
-  rows: number
-  ty: number
-}
-
-/** Fuse height unpacking into the shared-memory apron and write mip 0 directly to its destination. */
-export class HeightToNormalEncoder {
-  private readonly device: GPUDevice
-  private readonly capacity: number
-  private readonly tileSize: number
-  private readonly pipelines: DeferredHeightPipelines
-  private readonly heightU16Scratch: GPUTexture
-  private heightBitmapScratch: GPUTexture | null = null
-  private readonly paramBuffer: GPUBuffer
-  private readonly uniformStride: number
-  private readonly normalData = new ArrayBuffer(32)
-  private readonly normalF32 = new Float32Array(this.normalData)
-  private readonly normalU32 = new Uint32Array(this.normalData)
-
-  constructor(device: GPUDevice, capacity: number, tileSize = VIRTUAL_TILE_SIZE) {
-    this.device = device
-    this.capacity = capacity
-    this.tileSize = tileSize
-    this.pipelines = warmHeightPipelines(device)
-    this.heightU16Scratch = this.createHeightScratch('r16uint')
-    this.uniformStride = Math.max(32, device.limits.minUniformBufferOffsetAlignment)
-    this.paramBuffer = device.createBuffer({
-      label: 'ECV3 height-to-normal params',
-      size: this.uniformStride * capacity,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
-  }
-
-  private createHeightScratch(format: 'r16uint' | 'rgba16float') {
-    const usage = GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING
-    return this.device.createTexture({
-      label: `ECV3 ${format} height staging`,
-      size: [this.tileSize, this.tileSize, this.capacity],
-      format,
-      usage: format === 'rgba16float' ? usage | GPUTextureUsage.RENDER_ATTACHMENT : usage,
-    })
-  }
-
-  private stageInput(source: DecodedHeight10 | ImageBitmap, layer: number) {
-    const origin = [0, 0, layer]
-    const size = [this.tileSize, this.tileSize]
-    if ('yPlane' in source) {
-      this.device.queue.writeTexture(
-        { texture: this.heightU16Scratch, origin },
-        source.yPlane,
-        { bytesPerRow: source.bytesPerRow, rowsPerImage: this.tileSize },
-        size,
-      )
-      return {
-        texture: this.heightU16Scratch,
-        pipeline: this.pipelines.u16.get(),
-        invMaxVal: 1 / Math.max(1, source.maxVal),
-      }
-    }
-    const texture = (this.heightBitmapScratch ??= this.createHeightScratch('rgba16float'))
-    this.device.queue.copyExternalImageToTexture({ source }, { texture, origin }, size)
-    return { texture, pipeline: this.pipelines.bitmap.get(), invMaxVal: 1 }
-  }
-
-  private writeParams(
-    { relief, radiusMeters, cols, rows, ty, spanM }: HeightNormalParams,
-    invMaxVal: number,
-    offset: number,
-  ) {
-    const totalY = rows * VIRTUAL_TILE_INNER
-    const totalX = cols * VIRTUAL_TILE_INNER
-    const dLatPerPx = Math.PI / totalY
-    this.normalF32[0] = relief
-    this.normalF32[1] = (Math.PI * radiusMeters) / totalY
-    this.normalF32[2] = (2 * Math.PI * radiusMeters) / totalX
-    this.normalF32[3] = Math.PI * 0.5 - (ty * VIRTUAL_TILE_INNER - VIRTUAL_TILE_GUTTER) * dLatPerPx
-    this.normalF32[4] = dLatPerPx
-    this.normalU32[5] = this.tileSize
-    this.normalF32[6] = spanM
-    this.normalF32[7] = invMaxVal
-    this.device.queue.writeBuffer(this.paramBuffer, offset, this.normalData)
-  }
-
-  encode(
-    encoder: GPUCommandEncoder,
-    source: DecodedHeight10 | ImageBitmap,
-    params: HeightNormalParams,
-    layer: number,
-    output: GPUTextureView,
-  ) {
-    const { texture, pipeline, invMaxVal } = this.stageInput(source, layer)
-    const offset = layer * this.uniformStride
-    this.writeParams(params, invMaxVal, offset)
-    const bindings = this.device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: texture.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1 }) },
-        { binding: 1, resource: output },
-        { binding: 2, resource: { buffer: this.paramBuffer, offset, size: this.normalData.byteLength } },
-      ],
-    })
-    const groupCount = Math.ceil(this.tileSize / 8)
-    const pass = encoder.beginComputePass({ label: 'ECV3 height-to-normal' })
-    pass.setPipeline(pipeline)
-    pass.setBindGroup(0, bindings)
-    pass.dispatchWorkgroups(groupCount, groupCount)
-    pass.end()
-  }
-
-  destroy() {
-    this.heightU16Scratch.destroy()
-    this.heightBitmapScratch?.destroy()
-    this.paramBuffer.destroy()
   }
 }

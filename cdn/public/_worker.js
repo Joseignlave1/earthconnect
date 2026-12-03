@@ -1,6 +1,6 @@
 const versionedKey =
   /^(?:(?:assets\/(?:data|textures|compute-data\/planetary)|compute-data\/world)\/[a-zA-Z0-9_-]+-[a-f0-9]{64}\.[a-zA-Z0-9]+|releases\/[a-f0-9]{64}\.json)$/
-const ecv3Key = /^ecv3\/(?:earth|moon|mars)\/[a-z0-9_-]+\.ecv3$/
+const ecv3Key = /^ecv3(?:-v2)?\/(?:earth|moon|mars)\/[a-z0-9_-]+\.ecv3$/
 const ecp1Key = /^ecp1\/(?:moon|mars)-[a-z0-9_-]+\.ecp1$/
 const validVersionParam = /^[a-zA-Z0-9_-]{1,32}$/
 const maxCacheableChunkBytes = 4 * 1024 * 1024

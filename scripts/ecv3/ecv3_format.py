@@ -95,8 +95,15 @@ def strip_avif_header(avif_bytes: bytes) -> tuple[bytes, bytes, int, int]:
         raise ValueError("Invalid AVIF payload: missing mdat box")
     hdr = avif_bytes[: idx + 4]
     obu = avif_bytes[idx + 4 :]
-    iloc_off = hdr.find(struct.pack(">I", len(obu)))
     mdat_off = len(hdr) - 8
+    iloc_tag = hdr.find(b"iloc")
+    if iloc_tag >= 4:
+        iloc_start = iloc_tag - 4
+        iloc_size = struct.unpack_from(">I", hdr, iloc_start)[0]
+        cand = iloc_start + iloc_size - 4
+        if cand + 4 <= len(hdr) and struct.unpack_from(">I", hdr, cand)[0] == len(obu):
+            return hdr, obu, cand, mdat_off
+    iloc_off = hdr.rfind(struct.pack(">I", len(obu)))
     if iloc_off < 0:
         raise ValueError("Could not locate iloc extent_length in AVIF header")
     return hdr, obu, iloc_off, mdat_off

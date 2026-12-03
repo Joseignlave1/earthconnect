@@ -1,6 +1,8 @@
 import { Bc7TileEncoder, warmBc7Pipeline } from './bc7-gpu.ts'
 import {
+  AlbedoTileCompositor,
   HeightToNormalEncoder,
+  warmAlbedoCompositePipeline,
   warmHeightPipelines,
   type DecodedHeight10,
   type HeightNormalParams,
@@ -40,6 +42,7 @@ export class Ecv3TileGpuPool<B extends string> {
   private tileStaging: GPUTexture | null = null
   private bc7: Bc7TileEncoder | null = null
   private heightEncoder: HeightToNormalEncoder | null = null
+  private albedoCompositor: AlbedoTileCompositor | null = null
   poolTexture: GPUTexture
   allocated = false
   hasActiveFades = false
@@ -63,6 +66,7 @@ export class Ecv3TileGpuPool<B extends string> {
       if (!this.separate) warmBc7Pipeline(device, true)
     }
     warmHeightPipelines(device)
+    warmAlbedoCompositePipeline(device)
     warmTileMipPipeline(device, false)
     if (this.separate) warmTileMipPipeline(device, true)
     this.pageW = config.baseCols << (config.levelCount - 1)
@@ -131,6 +135,7 @@ export class Ecv3TileGpuPool<B extends string> {
       const normal = this.separate ? track(this.createPoolTexture('normal', slotCapacity, false)) : null
       const bc7 = this.useBc7 ? track(new Bc7TileEncoder(this.device, VIRTUAL_TILE_SIZE, ECV3_TILE_MIPS)) : null
       const height = track(new HeightToNormalEncoder(this.device, batchCapacity))
+      const compositor = track(new AlbedoTileCompositor(this.device, batchCapacity))
       // Albedo copies queued by the CPU need a distinct layer per tile. GPU-generated
       // normals can reuse layer 0 because each is consumed in command order.
       const staging = track(
@@ -162,6 +167,7 @@ export class Ecv3TileGpuPool<B extends string> {
       this.bc7 = bc7
       this.tileStaging = staging
       this.heightEncoder = height
+      this.albedoCompositor = compositor
       this.allocated = true
     } catch (error) {
       for (const resource of created) resource.destroy()
@@ -177,23 +183,51 @@ export class Ecv3TileGpuPool<B extends string> {
     }
   }
 
-  uploadAlbedoSlot(batch: GpuWorkBatch, slotIndex: number, source: ImageBitmap | VideoFrame, grayscale: boolean) {
+  uploadAlbedoSlot(
+    batch: GpuWorkBatch,
+    slotIndex: number,
+    source: ImageBitmap | VideoFrame,
+    grayscale: boolean,
+    alphaSource?: ImageBitmap | VideoFrame,
+  ) {
     const texture = this.tileStaging
     const layer = batch.unitIndex + Number(this.useBc7)
+    const srcW = 'displayWidth' in source ? source.displayWidth : source.width
+    const srcH = 'displayHeight' in source ? source.displayHeight : source.height
+    const needsComposite =
+      Boolean(alphaSource) || (srcW > 0 && srcW < VIRTUAL_TILE_SIZE) || (srcH > 0 && srcH < VIRTUAL_TILE_SIZE)
+    let staged: { srcWidth: number; srcHeight: number; hasAlpha: boolean } | null = null
     try {
       if (!texture) return false
-      this.device.queue.copyExternalImageToTexture(
-        { source },
-        { texture, origin: [0, 0, layer], colorSpace: 'srgb', premultipliedAlpha: false },
-        TILE_SIZE,
-      )
+      if (needsComposite) {
+        if (!this.albedoCompositor) return false
+        staged = this.albedoCompositor.stage(source, alphaSource, batch.unitIndex)
+        if (!staged) return false
+      } else {
+        this.device.queue.copyExternalImageToTexture(
+          { source },
+          { texture, origin: [0, 0, layer], colorSpace: 'srgb', premultipliedAlpha: false },
+          TILE_SIZE,
+        )
+      }
     } catch {
       // Some adapters reject a decoded VideoFrame as an external image.
       return false
     } finally {
       source.close()
+      alphaSource?.close()
     }
     const encoder = batch.getEncoder()
+    if (staged && this.albedoCompositor) {
+      this.albedoCompositor.encode(
+        encoder,
+        batch.unitIndex,
+        staged.srcWidth,
+        staged.srcHeight,
+        staged.hasAlpha,
+        tileMipView(texture, layer),
+      )
+    }
     generateTileMipmaps(this.device, encoder, texture, layer, this.separate)
     if (this.bc7) {
       this.bc7.encodeIntoArrayLayer(
@@ -234,6 +268,8 @@ export class Ecv3TileGpuPool<B extends string> {
   }
 
   destroy(bodies: Record<B, Ecv3BodyState>) {
+    this.albedoCompositor?.destroy()
+    this.albedoCompositor = null
     this.heightEncoder?.destroy()
     this.heightEncoder = null
     this.bc7?.destroy()

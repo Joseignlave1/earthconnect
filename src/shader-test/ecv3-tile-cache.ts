@@ -1,12 +1,11 @@
 import {
   Av1Height10Decoder,
-  decodeEcv3Albedo,
   decodeEcv3Bitmap,
+  ECV3_FLAG_DUAL_OBU,
+  ecv3DualAlphaTemplateId,
   Ecv3ChunkCache,
-  isEcv3GrayscaleAlbedo,
   loadEcv3PackIndex,
   unpackEcv3HeightBounds,
-  type DecodedHeight10,
   type Ecv3Pack,
   type Ecv3TileEntry,
   type Ecv3Template,
@@ -15,7 +14,17 @@ import { Av1OpaqueAlbedoDecoder, type Ecv3DecodeRequest } from './ecv3Decoders.t
 import { recordEcv3BackoffRetry, recordEcv3PackIndex, recordEcv3TileResult } from './ecv3NetProfiler.ts'
 import { Ecv3TileGpuPool } from './ecv3TileGpuPool.ts'
 import { Ecv3TileScheduler, type Ecv3TileLoupe, type Ecv3ViewCamera } from './ecv3TileScheduler.ts'
-import type { Ecv3BodyState, Ecv3TileCacheConfig, Ecv3TileJob, Ecv3TileSlot } from './ecv3TileTypes.ts'
+import {
+  closeDecodedTile,
+  decodeEcv3AlbedoTile,
+  type DecodedAlbedo,
+  type DecodedHeight,
+  type DecodedTile,
+  type Ecv3BodyState,
+  type Ecv3TileCacheConfig,
+  type Ecv3TileJob,
+  type Ecv3TileSlot,
+} from './ecv3TileTypes.ts'
 import { getGpuWorkScheduler, type GpuWorkBatch, type GpuWorkScheduler } from './gpuWorkScheduler.ts'
 import { createTileSampler, toPackHandle, VIRTUAL_TILE_SIZE } from './virtual-tiles.ts'
 
@@ -27,30 +36,18 @@ const MAX_CONCURRENT_ECV3_DECODES = 4
 const MAX_CONCURRENT_NETWORK_JOBS = 20
 const MAX_READY_UPLOADS = 24
 
-type DecodedAlbedo = {
-  kind: 'albedo'
-  image: ImageBitmap | VideoFrame
-  grayscale: boolean
-  fallback?: () => Promise<ImageBitmap>
-}
-type DecodedHeight = { kind: 'height'; image: DecodedHeight10 | ImageBitmap }
-type DecodedTile = DecodedAlbedo | DecodedHeight
-
 type ReadyUpload<B extends string> = { job: Ecv3TileJob<B>; entry: Ecv3TileEntry; tile: DecodedTile }
 type QueuedDecode<B extends string> = {
   job: Ecv3TileJob<B>
   entry: Ecv3TileEntry
   tpl: Ecv3Template
+  alphaTpl?: Ecv3Template
   obuBytes: Uint8Array
   ramHit: boolean
   netMs: number
 }
 
 const FAILURE_RETRY_DELAYS_MS = [1500, 3000, 6000] as const
-
-function closeTile({ image }: DecodedTile) {
-  if ('close' in image) image.close()
-}
 
 /**
  * Shared ECV3 virtual tile streaming engine for Earth and planetary (Moon/Mars) caches:
@@ -237,7 +234,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     }
     this.pendingDecodes.length = 0
     for (const item of this.readyUploads) {
-      closeTile(item.tile)
+      closeDecodedTile(item.tile)
       this.bodies[item.job.body].inFlight.delete(item.job.key)
     }
     this.readyUploads.length = 0
@@ -261,7 +258,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     this.pruneDemandQueue(this.pendingDecodes, item =>
       recordEcv3TileResult({ outcome: 'aborted', ramHit: item.ramHit, netMs: item.netMs, decodeMs: 0 }),
     )
-    this.pruneDemandQueue(this.readyUploads, item => closeTile(item.tile))
+    this.pruneDemandQueue(this.readyUploads, item => closeDecodedTile(item.tile))
   }
 
   /** Advance per-slot smooth fade-in weights; returns true while any tile is still crossfading. */
@@ -420,6 +417,9 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     try {
       const tpl = pack.templates.get(entry.tplId)
       if (!tpl) return
+      const alphaTpl =
+        (entry.flags & ECV3_FLAG_DUAL_OBU) !== 0 ? pack.templates.get(ecv3DualAlphaTemplateId(entry.flags)) : undefined
+      if ((entry.flags & ECV3_FLAG_DUAL_OBU) !== 0 && !alphaTpl) return
       const obuBytes = await this.chunkCache.readSlice(
         pack.handle,
         `${job.body}:${entry.packId}`,
@@ -434,7 +434,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
         recordEcv3TileResult({ outcome: 'aborted', ramHit, netMs, decodeMs: 0 })
         return
       }
-      this.pendingDecodes.push({ job, entry, tpl, obuBytes, ramHit, netMs })
+      this.pendingDecodes.push({ job, entry, tpl, alphaTpl, obuBytes, ramHit, netMs })
       queuedForDecode = true
       this.pumpDecodes()
     } catch {
@@ -475,7 +475,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     }
   }
 
-  private async runDecode({ job, entry, tpl, obuBytes, ramHit, netMs }: QueuedDecode<B>) {
+  private async runDecode({ job, entry, tpl, alphaTpl, obuBytes, ramHit, netMs }: QueuedDecode<B>) {
     const { signal } = this.controller
     const state = this.bodies[job.body]
     let tile: DecodedTile | null = null
@@ -490,7 +490,13 @@ export abstract class Ecv3TileCacheBase<B extends string> {
       const request = { signal, priority: job.priority, isStale }
       tile =
         job.kind === 0
-          ? await this.decodeAlbedo(tpl, obuBytes, request)
+          ? await decodeEcv3AlbedoTile(
+              tpl,
+              alphaTpl,
+              obuBytes,
+              this.useVideoAlbedo ? this.albedoDecoder : null,
+              request,
+            )
           : await this.decodeHeight(tpl, obuBytes, request)
       const decodeMs = performance.now() - decodeStartMs
       if (!tile || isStale()) {
@@ -508,7 +514,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
       recordEcv3TileResult({ outcome: stillWanted ? 'err' : 'aborted', ramHit, netMs, decodeMs })
       if (stillWanted) this.scheduleFailureRetry()
     } finally {
-      if (tile && !transferredToUpload) closeTile(tile)
+      if (tile && !transferredToUpload) closeDecodedTile(tile)
       this.activeDecodes--
       if (!transferredToUpload) state.inFlight.delete(job.key)
       this.pumpDecodes()
@@ -518,19 +524,6 @@ export abstract class Ecv3TileCacheBase<B extends string> {
 
   private wantsTile(job: Ecv3TileJob<B>) {
     return !this.destroyed && !this.pausedForFlight && this.activeDemand.has(`${job.body}:${job.key}`)
-  }
-
-  private async decodeAlbedo(
-    tpl: Ecv3Template,
-    bytes: Uint8Array,
-    request: Ecv3DecodeRequest,
-  ): Promise<DecodedAlbedo | null> {
-    const albedo = await decodeEcv3Albedo(tpl, bytes, this.useVideoAlbedo ? this.albedoDecoder : null, request)
-    if (!albedo) return null
-    const grayscale = isEcv3GrayscaleAlbedo(tpl)
-    return 'frame' in albedo
-      ? { kind: 'albedo', image: albedo.frame, grayscale, fallback: () => decodeEcv3Bitmap(tpl, bytes) }
-      : { kind: 'albedo', image: albedo.bitmap, grayscale }
   }
 
   private async decodeHeight(
@@ -589,17 +582,17 @@ export abstract class Ecv3TileCacheBase<B extends string> {
       // Transient upload error degrades gracefully to coarser levels or base textures.
       return false
     } finally {
-      if (ownsTile) closeTile(tile)
+      if (ownsTile) closeDecodedTile(tile)
       if (!retrying) state.inFlight.delete(key)
     }
   }
 
   private uploadAlbedo(batch: GpuWorkBatch, slotIndex: number, tile: DecodedAlbedo) {
     if (!this.useVideoAlbedo && tile.fallback) {
-      tile.image.close()
+      closeDecodedTile(tile)
       return false
     }
-    if (this.gpuPool.uploadAlbedoSlot(batch, slotIndex, tile.image, tile.grayscale)) return true
+    if (this.gpuPool.uploadAlbedoSlot(batch, slotIndex, tile.image, tile.grayscale, tile.alphaImage)) return true
     if (tile.fallback) {
       this.useVideoAlbedo = false
       this.albedoDecoder.destroy()
@@ -610,18 +603,19 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   private async retryAlbedoBitmap(
     { job, entry }: ReadyUpload<B>,
     { grayscale }: DecodedAlbedo,
-    decode: () => Promise<ImageBitmap>,
+    decode: () => Promise<{ bitmap: ImageBitmap; alphaBitmap?: ImageBitmap }>,
   ) {
     this.activeDecodes++
     let transferred = false
     try {
       if (!this.wantsTile(job)) return
-      const image = await decode()
+      const { bitmap: image, alphaBitmap: alphaImage } = await decode()
       if (!this.wantsTile(job)) {
         image.close()
+        alphaImage?.close()
         return
       }
-      this.readyUploads.push({ job, entry, tile: { kind: 'albedo', image, grayscale } })
+      this.readyUploads.push({ job, entry, tile: { kind: 'albedo', image, alphaImage, grayscale } })
       transferred = true
       this.workScheduler.requestDrain()
     } catch {
