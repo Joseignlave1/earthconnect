@@ -93,7 +93,7 @@ function createAssistantWorkspace() {
     },
     isPreviewVisible: previewId => current().visiblePreviews.includes(previewId),
     async showPreview(fileId, signal) {
-      if (workbench) await workbench.showPreview(fileId)
+      if (workbench) await workbench.showPreview(fileId, { preserveFocus: true })
       // Without the editor layout, the fallback shows the active file's preview.
       else current().showFile(fileId)
       return waitForControl(previews, previewListeners, fileId, signal)

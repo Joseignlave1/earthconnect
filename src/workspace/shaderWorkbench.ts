@@ -599,7 +599,7 @@ class ShaderWorkbenchSession {
       model: (fileId: string) => filesById.get(fileId)?.model,
       focus: () => this.activeEditor()?.focus(),
       focusShader: (fileId: string) => this.focusShader(fileId),
-      showPreview: (fileId: string) => this.showPreview(fileId),
+      showPreview: (fileId: string, options?: { preserveFocus?: boolean }) => this.showPreview(fileId, options),
       showAssistant: () => this.showAssistant(),
       isPreviewVisible: (fileId: string) => this.visiblePreviews.includes(fileId),
       previewFileAt: (target: Node) => {
@@ -645,7 +645,8 @@ class ShaderWorkbenchSession {
     group.focus()
   }
 
-  private async showPreview(fileId: string) {
+  /** `preserveFocus` keeps the keyboard where it is, for previews the assistant opens while the user reads the chat. */
+  private async showPreview(fileId: string, options: { preserveFocus?: boolean } = {}) {
     await syncQueue
     const entry = filesById.get(fileId)
     if (this.disposed || !entry) return
@@ -658,12 +659,15 @@ class ShaderWorkbenchSession {
     const direction = this.host.clientWidth >= 760 ? GroupDirection.RIGHT : GroupDirection.UP
     const adjacent = main.findGroup({ direction }, source)
     const previous = this.previewGroupIds.get(fileId)
+    // A new preview never covers the chat tab: the reply the user is reading would disappear behind it.
+    const free = (group: IEditorGroup | undefined) =>
+      group && !(group.activeEditor instanceof AssistantChatInput) ? group : undefined
     const group =
       ordered.find(candidate => findPreview(candidate, fileId)) ??
-      (previous === undefined ? undefined : main.getGroup(previous)) ??
-      (source.isEmpty ? source : (adjacent ?? this.addPreviewGroup(source)))
+      free(previous === undefined ? undefined : main.getGroup(previous)) ??
+      (source.isEmpty ? source : (free(adjacent) ?? this.addPreviewGroup(source)))
     await this.openPreview(fileId, group)
-    group.focus()
+    if (!options.preserveFocus) group.focus()
   }
 }
 

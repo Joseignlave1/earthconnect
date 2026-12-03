@@ -57,7 +57,9 @@ export type WgslEditorProps = {
   label?: string
 }
 
-export type WorkbenchCommands = { showPreview: (fileId: string) => Promise<void> }
+export type WorkbenchCommands = {
+  showPreview: (fileId: string, options?: { preserveFocus?: boolean }) => Promise<void>
+}
 
 export type WgslEditorState = WgslEditorProps & Required<Pick<WgslEditorProps, 'prelude' | 'label' | 'analyzerEnabled'>>
 
@@ -227,7 +229,7 @@ export class WgslEditorSession {
     if (!this.controller.signal.aborted) {
       bench.renderVisibleEditors()
       this.workbenchReady = true
-      this.getProps().onWorkbench?.({ showPreview: id => bench.showPreview(id) })
+      this.getProps().onWorkbench?.({ showPreview: (id, options) => bench.showPreview(id, options) })
       this.getProps().onLayoutReady()
       this.maybeStartAnalyzer()
     }
