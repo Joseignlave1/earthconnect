@@ -331,6 +331,56 @@ async function verifyFullWorld(device, earth, ref) {
     return { criteriaScores, emptyScores, narrowScore }
   }
 
+  async function checkReadCells() {
+    const { layout, chunks, fields } = earth
+    const picks = [layout.addressAt(85, 33), layout.addressAt(15.55, -26.28), layout.addressAt(-69.12, -24.62)].map(
+      located => located.address,
+    )
+    for (const chunk of chunks.filter((_, index) => index % 7 === 0)) {
+      picks.push(chunk.firstAddress, chunk.firstAddress + chunk.rows - 1)
+    }
+    const addresses = [...picks, -1, layout.rows, 0.5]
+    const started = performance.now()
+    const cells = await earth.readCells(addresses)
+    const readMs = performance.now() - started
+    assert(cells.length === addresses.length, 'readCells must return one entry per address')
+    assert(
+      cells.slice(picks.length).every(cell => cell === null),
+      'readCells must return null for invalid addresses',
+    )
+    const byChunk = new Map()
+    for (const [input, address] of picks.entries()) {
+      const { chunk, row } = layout.locate(address)
+      byChunk.set(chunk, [...(byChunk.get(chunk) ?? []), { input, row }])
+    }
+    let compared = 0
+    for (const [index, requests] of byChunk) {
+      const { rows, packedInput } = chunks[index]
+      await readCodes({ rows, packedInput }, data => {
+        const codes = new Uint16Array(data)
+        for (const { input, row } of requests) {
+          const cell = cells[input]
+          assert(cell && Object.keys(cell).length === fields.length, `readCells returned no fields for ${input}`)
+          for (const [field, { name, encoding }] of fields.entries()) {
+            const code = codes[field * rows + row]
+            const expected = code === 0 ? null : Math.fround((code - encoding.origin) / encoding.denominator)
+            assert(
+              cell[name] === expected,
+              `readCells ${name} at chunk ${index} row ${row}: ${cell[name]} ≠ ${expected}`,
+            )
+            compared++
+          }
+        }
+      })
+    }
+    const controller = new AbortController()
+    controller.abort()
+    await rejects(earth.readCells(picks.slice(0, 1), controller.signal), /abort/i)
+    const readCellsMs = Math.round(readMs * 10) / 10
+    console.log(`Read ${picks.length} cells (${compared} fields) with readCells in ${readCellsMs} ms`)
+    return { readCellsMs, readCellsCompared: compared }
+  }
+
   async function checkShaderCoordinates() {
     const boundary = earth.chunks[1].firstAddress
     const checks = [
@@ -556,6 +606,8 @@ async function verifyFullWorld(device, earth, ref) {
 
   let reconstructedBytes = 0
   try {
+    // Independent of the score buffers, so it runs before the score comparisons.
+    const readCells = await checkReadCells()
     await checkScores(baseline, false)
     const warmStart = performance.now()
     await earth.dispatchShader(baselineQuerySource(earth, ref.changed))
@@ -578,7 +630,16 @@ async function verifyFullWorld(device, earth, ref) {
     await checkShaderCoordinates()
     const shaderScores = await checkShaderScores()
     await earth.dispatchShader(baselineQuerySource(earth))
-    return { baseline, moved, reconstructedBytes, changedQueryMs, hashes, shaderScores, ...criteriaQueries }
+    return {
+      baseline,
+      moved,
+      reconstructedBytes,
+      changedQueryMs,
+      hashes,
+      shaderScores,
+      ...criteriaQueries,
+      ...readCells,
+    }
   } finally {
     staging.destroy()
     codes.destroy()

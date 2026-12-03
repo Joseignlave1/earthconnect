@@ -49,7 +49,9 @@ export function workspaceAssets(
       return new Response(await blob(new URL(url).pathname.slice(1), signal))
     },
     dispose() {
-      for (const url of objectUrls.values()) URL.revokeObjectURL(url)
+      for (const url of objectUrls.values()) {
+        URL.revokeObjectURL(url)
+      }
       objectUrls.clear()
       directUrls.clear()
     },
