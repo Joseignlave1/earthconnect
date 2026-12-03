@@ -58,16 +58,16 @@ const assetMetadataSchema = v.object({
   contentType: v.string(),
 })
 
-function isRuntimePath(path: string) {
-  return (
-    renderPaths.includes(path) ||
-    optionalRenderPaths.has(path) ||
-    path === scorePath ||
-    /^compute-data\/world\/chunk-\d+\.zst$/.test(path)
-  )
-}
-
-function parseReleaseAsset(path: string, value: unknown): Asset {
+function parseReleaseAsset(path: string, value: unknown, ignored: boolean): Asset {
+  if (
+    !ignored &&
+    !renderPaths.includes(path) &&
+    !optionalRenderPaths.has(path) &&
+    path !== scorePath &&
+    !/^compute-data\/world\/chunk-\d+\.zst$/.test(path)
+  ) {
+    throw new Error(`Unexpected Earth data file ${path}.`)
+  }
   if (!v.is(assetMetadataSchema, value)) throw new Error(`Invalid Earth data metadata for ${path}.`)
   const { sha256, bytes, contentType } = value
   const dot = path.lastIndexOf('.')
@@ -77,8 +77,7 @@ function parseReleaseAsset(path: string, value: unknown): Asset {
   return { key, bytes, sha256, contentType }
 }
 
-/** Exported for tests. */
-export function parseRelease(value: unknown, etag: string | null): Release {
+function parseRelease(value: unknown, etag: string | null): Release {
   if (!v.is(objectSchema, value)) throw new Error('Invalid Earth data release.')
   if (
     !v.is(releaseSchema, value) ||
@@ -92,21 +91,14 @@ export function parseRelease(value: unknown, etag: string | null): Release {
   const entries = Object.entries(assets)
   let bytes = 0
   let manifestBytes = 0
-  // Files this version does not use are skipped, not downloaded, so a newer release published to
-  // the CDN cannot stop an older client from starting. Their metadata and sizes are still checked.
-  const unknown: string[] = []
   for (const [path, item] of entries) {
-    const used = isRuntimePath(path)
-    if (!used && !ignoredPaths.has(path)) unknown.push(path)
-    const asset = parseReleaseAsset(path, item)
+    const ignored = ignoredPaths.has(path)
+    const asset = parseReleaseAsset(path, item, ignored)
     manifestBytes += asset.bytes
-    if (used) {
+    if (!ignored) {
       files[path] = asset
       bytes += asset.bytes
     }
-  }
-  if (unknown.length) {
-    console.warn(`The Earth data release lists files this version does not use; skipping ${unknown.join(', ')}.`)
   }
   const score = files[scorePath]
   if (
