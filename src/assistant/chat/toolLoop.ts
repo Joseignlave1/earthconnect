@@ -2,6 +2,7 @@ import type { AssistantToolHost, ToolResult } from '../tools/contract.ts'
 import { dispatchTool } from '../tools/dispatch.ts'
 import type { ChatResponder, ChatTurn } from './chatStore.ts'
 import { editConfirmation } from './editConfirmation.ts'
+import { createFixAttempts, type FixAttempts } from './fixAttempts.ts'
 import type { ModelConversation, ModelRequest, ModelToolCall, ModelUsage } from './modelClient.ts'
 import { availableTools, buildInstructions } from './systemPrompt.ts'
 
@@ -26,7 +27,15 @@ function errorResult(code: 'INVALID_ARGUMENTS' | 'ENGINE_NOT_READY' | 'CANCELLED
   return { ok: false, error: { code, message } } satisfies ToolResult<never>
 }
 
-type CallOutcome = { result: ToolResult<unknown>; skipped?: true }
+/** `note` is extra guidance for the model, sent next to the result. `detail` is what the tool row shows. */
+type CallOutcome = { result: ToolResult<unknown>; skipped?: true; note?: string; detail?: string }
+
+/**
+ * What the tool loop remembers. `ownFiles`: files the assistant created in this conversation, edited without asking.
+ * `allowed`: files the user let it fix without asking for the rest of the current reply. `attempts`: failed runs per
+ * file in the current reply.
+ */
+type LoopState = { ownFiles: Set<string>; allowed: Set<string>; attempts: FixAttempts }
 
 const stopped = () => ({ result: errorResult('CANCELLED', 'The user stopped the reply before this tool ran.') })
 
@@ -35,8 +44,12 @@ function declined(fileName: string): CallOutcome {
   return { result: errorResult('CANCELLED', message), skipped: true }
 }
 
-/** `ownFiles` holds the files the assistant created in this conversation: they are edited without asking. */
-async function runToolCall(call: ModelToolCall, host: AssistantToolHost | null, turn: ChatTurn, ownFiles: Set<string>) {
+async function runToolCall(
+  call: ModelToolCall,
+  host: AssistantToolHost | null,
+  turn: ChatTurn,
+  state: LoopState,
+): Promise<CallOutcome> {
   const { signal } = turn
   if (signal.aborted) return stopped()
   if (!host) {
@@ -48,13 +61,18 @@ async function runToolCall(call: ModelToolCall, host: AssistantToolHost | null, 
   } catch {
     return { result: errorResult('INVALID_ARGUMENTS', 'The arguments were not valid JSON. Send a JSON object.') }
   }
-  const confirmation = editConfirmation(call.name, input, host, ownFiles)
-  if (confirmation && !(await turn.confirm(call.callId, confirmation))) {
-    return signal.aborted ? stopped() : declined(confirmation.fileName)
+  const trusted = new Set([...state.ownFiles, ...state.allowed])
+  const confirmation = editConfirmation(call.name, input, host, trusted)
+  if (confirmation) {
+    const approval = await turn.confirm(call.callId, confirmation)
+    if (approval === 'skip') return signal.aborted ? stopped() : declined(confirmation.fileName)
+    if (approval === 'allow') state.allowed.add((input as { fileId: string }).fileId)
   }
+  const blocked = state.attempts.before(call.name, input)
+  if (blocked) return blocked
   const result = await dispatchTool(host, call.name, input, signal)
-  if (call.name === 'create_shader' && result.ok) ownFiles.add((result.data as { fileId: string }).fileId)
-  return { result }
+  if (call.name === 'create_shader' && result.ok) state.ownFiles.add((result.data as { fileId: string }).fileId)
+  return { result, ...state.attempts.after(call.name, result) }
 }
 
 /**
@@ -65,13 +83,14 @@ async function runToolCalls(
   calls: readonly ModelToolCall[],
   options: ToolLoopOptions,
   turn: ChatTurn,
-  ownFiles: Set<string>,
+  state: LoopState,
 ) {
   for (const call of calls) {
-    const { result, skipped }: CallOutcome = await runToolCall(call, options.getHost(), turn, ownFiles)
+    const { result, skipped, note, detail } = await runToolCall(call, options.getHost(), turn, state)
     if (skipped) turn.finishTool(call.callId, 'cancelled', 'Skipped')
+    else if (detail) turn.finishTool(call.callId, false, detail)
     else turn.finishTool(call.callId, result.ok, result.ok ? undefined : result.error.code)
-    options.conversation.addToolResult(call.callId, JSON.stringify(result))
+    options.conversation.addToolResult(call.callId, JSON.stringify(note ? { ...result, note } : result))
   }
 }
 
@@ -97,10 +116,12 @@ export function createToolLoop(options: ToolLoopOptions) {
     const message = turn.history.at(-1)
     if (message?.role !== 'user') return
     options.conversation.addUserMessage(message.text)
+    // Permission to fix a file and the count of failed runs both last for one reply.
+    const state: LoopState = { ownFiles, allowed: new Set(), attempts: createFixAttempts(options.getHost) }
     for (let round = 0; round < maxRounds; round++) {
       const calls = await streamRound(options, turn)
       if (!calls.length) return
-      await runToolCalls(calls, options, turn, ownFiles)
+      await runToolCalls(calls, options, turn, state)
       if (turn.signal.aborted) return
     }
     throw new Error(`The assistant stopped after ${maxRounds} tool rounds without a final answer. Ask it to continue.`)

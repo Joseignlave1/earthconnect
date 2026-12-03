@@ -13,7 +13,7 @@
     "format": "biome format --write",
     "format:check": "biome format",
     "fetch:assets": "node scripts/hydrate-assets.mjs",
-    "test:assistant": "node --test tests/assistant-tools.test.ts tests/assistant-dispatch.test.ts tests/assistant-host.test.ts tests/assistant-chat.test.ts tests/assistant-loop.test.ts tests/assistant-markdown.test.ts",
+    "test:assistant": "node --test tests/assistant-tools.test.ts tests/assistant-dispatch.test.ts tests/assistant-host.test.ts tests/assistant-chat.test.ts tests/assistant-loop.test.ts tests/assistant-markdown.test.ts tests/assistant-fix.test.ts",
     "test:proxy": "node --test tests/assistant-proxy.test.ts",
     "proxy:dev": "npx wrangler@4.129.0 dev --config assistant-proxy/wrangler.toml",
     "gen:wgsl-layouts": "node scripts/generate-wgsl-layouts.mjs",

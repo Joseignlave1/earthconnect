@@ -4,6 +4,11 @@ export type EditConfirmation = {
   fileName: string
   edits: readonly { oldText: string; newText: string }[]
 }
+/**
+ * The user's answer to an edit: apply it, apply it and stop asking about that file for the rest of the reply, or
+ * skip it.
+ */
+export type Approval = 'apply' | 'allow' | 'skip'
 export type ToolPart = {
   kind: 'tool'
   callId: string
@@ -35,8 +40,8 @@ export type ChatTurn = {
   startTool: (callId: string, name: string) => void
   /** `cancelled`: the call did not run because the user skipped it; shown as neither success nor failure. */
   finishTool: (callId: string, outcome: boolean | 'cancelled', detail?: string) => void
-  /** Ask the user to approve a tool call. Resolves false if they skip it, or when the turn is stopped or cleared. */
-  confirm: (callId: string, confirmation: EditConfirmation) => Promise<boolean>
+  /** Ask the user to approve a tool call. Resolves 'skip' if they skip it, or when the turn is stopped or cleared. */
+  confirm: (callId: string, confirmation: EditConfirmation) => Promise<Approval>
 }
 export type ChatResponder = (turn: ChatTurn) => Promise<void>
 
@@ -72,25 +77,25 @@ function updateToolPart(parts: readonly AssistantPart[], callId: string, change:
   return parts.map(part => (part.kind === 'tool' && part.callId === callId ? change(part) : part))
 }
 
-/** Tool calls waiting for the user's answer. Aborting the turn answers them with false. */
+/** Tool calls waiting for the user's answer. Aborting the turn answers them with 'skip'. */
 function createPendingAnswers() {
-  const pending = new Map<string, (approved: boolean) => void>()
+  const pending = new Map<string, (approval: Approval) => void>()
   return {
     wait(callId: string, signal: AbortSignal) {
-      return new Promise<boolean>(resolve => {
-        const settle = (approved: boolean) => {
+      return new Promise<Approval>(resolve => {
+        const settle = (approval: Approval) => {
           if (pending.get(callId) !== settle) return
           pending.delete(callId)
           signal.removeEventListener('abort', onAbort)
-          resolve(approved)
+          resolve(approval)
         }
-        const onAbort = () => settle(false)
+        const onAbort = () => settle('skip')
         pending.set(callId, settle)
         signal.addEventListener('abort', onAbort, { once: true })
       })
     },
-    answer(callId: string, approved: boolean) {
-      pending.get(callId)?.(approved)
+    answer(callId: string, approval: Approval) {
+      pending.get(callId)?.(approval)
     },
   }
 }
@@ -136,9 +141,9 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
 
   async function askUser(replyId: string, callId: string, confirmation: EditConfirmation, signal: AbortSignal) {
     updateTool(replyId, callId, part => ({ ...part, status: 'awaiting', confirmation }))
-    const approved = await answers.wait(callId, signal)
+    const approval = await answers.wait(callId, signal)
     if (!signal.aborted) updateTool(replyId, callId, part => withStatus(part, 'running'))
-    return approved
+    return approval
   }
 
   async function send(text: string) {
@@ -172,7 +177,7 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
         updateTool(reply.id, callId, part => ({ ...withStatus(part, finishedStatus(outcome)), detail }))
       },
       confirm: (callId, confirmation) =>
-        live() ? askUser(reply.id, callId, confirmation, signal) : Promise.resolve(false),
+        live() ? askUser(reply.id, callId, confirmation, signal) : Promise.resolve<Approval>('skip'),
     }
 
     try {

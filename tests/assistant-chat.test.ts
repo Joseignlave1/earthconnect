@@ -203,8 +203,8 @@ test('a tool waiting for approval shows its confirmation and resumes with the an
     status: 'awaiting',
     confirmation,
   })
-  store.answer('call-1', true)
-  assert.equal(await answer, true)
+  store.answer('call-1', 'apply')
+  assert.equal(await answer, 'apply')
   const resumed = store.getSnapshot().messages[1]
   assert.deepEqual(resumed.role === 'assistant' && resumed.parts[0], {
     kind: 'tool',
@@ -212,7 +212,7 @@ test('a tool waiting for approval shows its confirmation and resumes with the an
     name: 'edit_shader',
     status: 'running',
   })
-  store.answer('call-1', false)
+  store.answer('call-1', 'skip')
   turn.finishTool('call-1', 'cancelled', 'Skipped')
   const finished = store.getSnapshot().messages[1]
   assert.equal(
@@ -223,7 +223,7 @@ test('a tool waiting for approval shows its confirmation and resumes with the an
   await sending
 })
 
-test('stopping or clearing answers a pending approval with no', async () => {
+test('stopping or clearing answers a pending approval with skip', async () => {
   for (const end of ['stop', 'clear'] as const) {
     const { turns, responder } = controlledResponder()
     const store = createChatStore(responder)
@@ -231,13 +231,13 @@ test('stopping or clearing answers a pending approval with no', async () => {
     turns[0].startTool('call-1', 'edit_shader')
     const answer = turns[0].confirm('call-1', { fileName: 'score.wgsl', edits: [] })
     store[end]()
-    assert.equal(await answer, false)
+    assert.equal(await answer, 'skip')
     const reply = store.getSnapshot().messages[1]
     if (end === 'stop') {
       assert.equal(reply.role === 'assistant' && reply.parts[0].kind === 'tool' && reply.parts[0].status, 'cancelled')
     } else {
       assert.equal(reply, undefined)
     }
-    assert.equal(await turns[0].confirm('call-2', { fileName: 'x', edits: [] }), false, 'a dead turn never asks')
+    assert.equal(await turns[0].confirm('call-2', { fileName: 'x', edits: [] }), 'skip', 'a dead turn never asks')
   }
 })

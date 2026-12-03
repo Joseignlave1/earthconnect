@@ -14,6 +14,7 @@ import {
   KeybindingsRegistry,
 } from '@codingame/monaco-vscode-api/vscode/vs/platform/keybinding/common/keybindingsRegistry'
 import { assistantChatScheme } from './assistantChatEditor'
+import { registerFixWithAssistant } from './assistantQuickFix'
 import type { ShaderFile, ShaderFileKind } from './shaderProject'
 import { getPreviewFileId, shaderPreviewScheme } from './shaderPreviewEditor'
 import { getFileId } from './shaderWorkbench'
@@ -151,6 +152,7 @@ export async function registerShaderProjectActions(project: ProjectActions) {
     store.add(MenuRegistry.appendMenuItem(menu, { command: revealSource, when: editorIsPreview, group: '2_wgsl' }))
   }
   registerOpenAssistant(store, project.onOpenAssistant)
+  registerFixWithAssistant(store, project.onOpenAssistant)
   store.add(
     MenuRegistry.appendMenuItem(MenuId.EditorContext, {
       command: showPreview,

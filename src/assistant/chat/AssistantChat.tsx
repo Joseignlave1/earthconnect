@@ -1,6 +1,7 @@
 import { ArrowUp, Check, FilePen, Hand, LoaderCircle, Sparkles, Square, Trash2, Wrench, X } from 'lucide-react'
 import { type KeyboardEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
+  type Approval,
   type AssistantMessage,
   assistantChat,
   type ChatStore,
@@ -16,7 +17,7 @@ const EXAMPLE_PROMPTS = [
   'Why does my shader not compile?',
 ]
 
-type Answer = (callId: string, approved: boolean) => void
+type Answer = (callId: string, approval: Approval) => void
 
 const STATUS_ICONS = { running: LoaderCircle, awaiting: Hand, ok: Check, error: X, cancelled: Square }
 const STATUS_LABELS = {
@@ -59,10 +60,18 @@ function EditCard({
       </div>
       <p className="assistant-confirm-note">Applying it restarts this file's undo history.</p>
       <div className="assistant-confirm-actions">
-        <button type="button" className="assistant-button" data-primary="" onClick={() => onAnswer(callId, true)}>
+        <button type="button" className="assistant-button" data-primary="" onClick={() => onAnswer(callId, 'apply')}>
           Apply
         </button>
-        <button type="button" className="assistant-button" onClick={() => onAnswer(callId, false)}>
+        <button
+          type="button"
+          className="assistant-button"
+          title={`Apply, and let the assistant keep fixing ${fileName} without asking again in this reply`}
+          onClick={() => onAnswer(callId, 'allow')}
+        >
+          Apply and allow fixes
+        </button>
+        <button type="button" className="assistant-button" onClick={() => onAnswer(callId, 'skip')}>
           Skip
         </button>
       </div>

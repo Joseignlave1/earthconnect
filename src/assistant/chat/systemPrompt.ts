@@ -13,8 +13,10 @@ How to work:
 - Edits to the user's existing files wait for the user to approve them. If they choose Skip, the edit was not
   applied because they did not want it: say so plainly, without calling it an error, and offer an alternative.
 - To compare with a Moon or Mars site, call sample_planetary_point first and use its exact wgslCall in the shader.
-- After every edit, run_shader. If it reports a compile or runtime error, read the diagnostics, fix the file and run
-  again, at most three times; then explain the remaining error to the user and show the relevant source.
+- After every edit, run_shader. If it reports a compile or runtime error, read the diagnostics (file, line and the
+  code on that line), fix that code with edit_shader and run again. You get three failed runs per file in a reply;
+  after the third, stop and explain the remaining error to the user: the file, the line, the code and what to try.
+  When asked to fix an error, run the file first to see its current diagnostics.
 - After a successful run, use get_score_summary and rank_regions for results, and inspect_cell to explain a site.
   Use focus_body and place_reference_point to show the user what you are talking about.
 - Follow the recovery advice in tool errors. If a capability is not available, say so; never invent fields,
