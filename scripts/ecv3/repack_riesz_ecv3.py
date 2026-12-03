@@ -501,29 +501,36 @@ def encode_riesz_tile(
     aux = pack_riesz_aux(scale, nz_pow)
 
     # Try error-gated half-res (min(w_lat, 256) x 256) on leaf residual tiles!
-    # Fast NumPy pre-filter avoids wasting an avifenc call on high-detail tiles.
+    # Fast 0.2ms spatial RMSE gate skips the FFT + avifenc check on detailed tiles.
     if is_leaf and has_parent:
         hw = min(w_lat, 256)
         u8_half = np.asarray(Image.fromarray(u8_full, mode="L").resize((hw, 256), Image.Resampling.BOX))
-        rgx_pre, rgy_pre = _reconstruct_riesz_f16(u8_half, scale, mx_im, my_im, pgx, pgy, w_mod)
-        pre_err = normal_error_stats(gt_n, grad_to_inner_normal(rgx_pre, rgy_pre))
-        if pre_err[0] <= cfg["half_mean"] and pre_err[2] <= cfg["half_p99"]:
-            tpl_h, obu_h, io_h, mo_h, dec_h = encode_riesz_mono_avif(u8_half, cfg["q_half"], speed=speed, decode=True)
-            assert dec_h is not None
-            rgx_h, rgy_h = _reconstruct_riesz_f16(dec_h, scale, mx_im, my_im, pgx, pgy, w_mod)
-            err_h = normal_error_stats(gt_n, grad_to_inner_normal(rgx_h, rgy_h))
-            if err_h[0] <= cfg["half_mean"] and err_h[2] <= cfg["half_p99"]:
-                rec = {
-                    "tpl_id": RIESZ_TPL_IDS[(hw, 256)],
-                    "tpl": (tpl_h, io_h, mo_h),
-                    "obu": obu_h,
-                    "q": cfg["q_half"],
-                    "flags": flags,
-                    "aux": aux,
-                    "w": hw,
-                    "h": 256,
-                }
-                return tkey, rec, None, err_h
+        u8_lin = np.asarray(
+            Image.fromarray(u8_half, mode="L").resize((TILE_SIZE, TILE_SIZE), Image.Resampling.BILINEAR)
+        )
+        u_rmse = float(np.sqrt(np.mean((u8_full.astype(np.float32) - u8_lin.astype(np.float32)) ** 2))) / scale
+        if u_rmse <= 0.045:
+            rgx_pre, rgy_pre = _reconstruct_riesz_f16(u8_half, scale, mx_im, my_im, pgx, pgy, w_mod)
+            pre_err = normal_error_stats(gt_n, grad_to_inner_normal(rgx_pre, rgy_pre))
+            if pre_err[0] <= cfg["half_mean"] and pre_err[2] <= cfg["half_p99"]:
+                tpl_h, obu_h, io_h, mo_h, dec_h = encode_riesz_mono_avif(
+                    u8_half, cfg["q_half"], speed=speed, decode=True
+                )
+                assert dec_h is not None
+                rgx_h, rgy_h = _reconstruct_riesz_f16(dec_h, scale, mx_im, my_im, pgx, pgy, w_mod)
+                err_h = normal_error_stats(gt_n, grad_to_inner_normal(rgx_h, rgy_h))
+                if err_h[0] <= cfg["half_mean"] and err_h[2] <= cfg["half_p99"]:
+                    rec = {
+                        "tpl_id": RIESZ_TPL_IDS[(hw, 256)],
+                        "tpl": (tpl_h, io_h, mo_h),
+                        "obu": obu_h,
+                        "q": cfg["q_half"],
+                        "flags": flags,
+                        "aux": aux,
+                        "w": hw,
+                        "h": 256,
+                    }
+                    return tkey, rec, None, err_h
 
     # Full-height (w_lat x 512) encode
     q_use = cfg["q_leaf"] if is_leaf else cfg["q_parent"]
@@ -719,63 +726,104 @@ def repack_pack_riesz(
     }
 
 
+def _upload_and_cleanup(r2_key: str, out_path: Path, cdn_dir: Path, keep_local: bool, state_file: Path | None) -> str:
+    upload_r2_wrangler(r2_key, out_path, cdn_dir)
+    if not keep_local:
+        out_path.unlink(missing_ok=True)
+    if state_file is not None:
+        with state_file.open("a", encoding="utf-8") as f:
+            f.write(f"{r2_key}\n")
+    return r2_key
+
+
+def _build_pack_jobs(body: str, packs_arg: str) -> list[tuple[str, int]]:
+    if packs_arg:
+        if body == "all":
+            raise SystemExit("--packs requires a specific --body")
+        return [(body, int(tok.strip())) for tok in packs_arg.split(",") if tok.strip()]
+    jobs: list[tuple[str, int]] = []
+    for b in ["earth", "moon", "mars"] if body == "all" else [body]:
+        ids = EARTH_LAND_PACK_IDS if b == "earth" else range(48)
+        jobs.extend((b, pid) for pid in ids)
+    return jobs
+
+
 def main():
     ap = argparse.ArgumentParser(description="Repack ECV3 packs with Bounded Riesz 8-bit mono terrain tiles.")
     ap.add_argument("--body", choices=["earth", "moon", "mars", "all"], default="all")
     ap.add_argument("--packs", type=str, default="", help="Comma-separated pack IDs (only with single --body).")
     ap.add_argument("--out-dir", type=Path, default=Path("/tmp/ecv3-riesz-out"))
-    ap.add_argument("--cache-dir", type=Path, default=Path("/tmp/ecv3-riesz-cache"))
+    ap.add_argument("--cache-dir", type=Path, default=None)
     ap.add_argument("--dst-namespace", type=str, default="ecv3-v2")
     ap.add_argument("--speed", type=int, default=6)
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--upload", action="store_true")
-    ap.add_argument("--cdn-dir", type=Path, default=Path("."))
+    ap.add_argument("--upload-workers", type=int, default=4)
+    ap.add_argument("--keep-local", action="store_true")
+    ap.add_argument("--state-file", type=Path, default=None, help="Resume log of already-uploaded R2 keys.")
+    ap.add_argument("--cdn-dir", type=Path, default=Path(__file__).resolve().parents[2] / "cdn")
     args = ap.parse_args()
 
-    jobs: list[tuple[str, int]] = []
-    if args.packs:
-        if args.body == "all":
-            raise SystemExit("--packs requires a specific --body")
-        for tok in args.packs.split(","):
-            if tok.strip():
-                jobs.append((args.body, int(tok.strip())))
-    else:
-        bodies = ["earth", "moon", "mars"] if args.body == "all" else [args.body]
-        for b in bodies:
-            if b == "earth":
-                jobs.extend((b, pid) for pid in EARTH_LAND_PACK_IDS)
-            else:
-                jobs.extend((b, pid) for pid in range(48))
+    done_keys: set[str] = set()
+    if args.state_file and args.state_file.exists():
+        done_keys = {ln.strip() for ln in args.state_file.read_text(encoding="utf-8").splitlines() if ln.strip()}
 
-    tot_v1_dem = tot_riesz_dem = tot_out = tot_v1 = 0.0
+    all_jobs = _build_pack_jobs(args.body, args.packs)
+    jobs = [(b, pid) for (b, pid) in all_jobs if pack_key(args.dst_namespace, b, pid) not in done_keys]
+    if done_keys:
+        print(f"Resuming: skipping {len(all_jobs) - len(jobs)} done packs, {len(jobs)} remaining.", flush=True)
+
+    tot_v1_dem = tot_riesz_dem = tot_out = tot_v1 = tot_vis = 0.0
     t_all = time.perf_counter()
-    for idx, (b, pid) in enumerate(jobs, 1):
-        st = repack_pack_riesz(
-            b,
-            pid,
-            args.out_dir,
-            speed=args.speed,
-            workers=args.workers,
-            cache_dir=args.cache_dir,
-            upload=args.upload,
-            dst_namespace=args.dst_namespace,
-            cdn_dir=args.cdn_dir,
-        )
-        tot_v1 += st["v1_total_mb"]
-        tot_v1_dem += st["v1_dem_mb"]
-        tot_riesz_dem += st["riesz_dem_mb"]
-        tot_out += st["out_total_mb"]
-        ratio = (100.0 * st["riesz_dem_mb"] / st["v1_dem_mb"]) if st["v1_dem_mb"] > 0 else 0.0
-        print(
-            f"[{idx}/{len(jobs)}] {b:5s} p{pid:03d}: DEM {st['v1_dem_mb']:5.2f} -> {st['riesz_dem_mb']:5.2f} MB "
-            f"({ratio:4.1f}% v1) | total {st['out_total_mb']:5.2f} MB | tiles={st['dem_tiles']} "
-            f"(256={st['half_res']}, prune={st['pruned']}) | {st['seconds']:.1f}s",
-            flush=True,
-        )
+    pending_uploads: list[concurrent.futures.Future[str]] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.upload_workers)) as up_pool:
+        for idx, (b, pid) in enumerate(jobs, 1):
+            st = repack_pack_riesz(
+                b,
+                pid,
+                args.out_dir,
+                speed=args.speed,
+                workers=args.workers,
+                cache_dir=args.cache_dir,
+                upload=False,
+                dst_namespace=args.dst_namespace,
+                cdn_dir=args.cdn_dir,
+            )
+            r2_key = pack_key(args.dst_namespace, b, pid)
+            if args.upload:
+                # Keep bounded in-flight uploads so /tmp never fills up
+                while len(pending_uploads) >= max(4, args.upload_workers * 2):
+                    pending_uploads.pop(0).result()
+                pending_uploads.append(
+                    up_pool.submit(
+                        _upload_and_cleanup,
+                        r2_key,
+                        Path(st["out_path"]),
+                        args.cdn_dir,
+                        args.keep_local,
+                        args.state_file,
+                    )
+                )
+            tot_v1 += st["v1_total_mb"]
+            tot_v1_dem += st["v1_dem_mb"]
+            tot_vis += st["vis_mb"]
+            tot_riesz_dem += st["riesz_dem_mb"]
+            tot_out += st["out_total_mb"]
+            ratio = (100.0 * st["riesz_dem_mb"] / st["v1_dem_mb"]) if st["v1_dem_mb"] > 0 else 0.0
+            print(
+                f"[{idx}/{len(jobs)}] {b:5s} p{pid:03d}: DEM {st['v1_dem_mb']:5.2f} -> {st['riesz_dem_mb']:5.2f} MB "
+                f"({ratio:4.1f}% v1) | total {st['out_total_mb']:5.2f} MB | tiles={st['dem_tiles']} "
+                f"(256={st['half_res']}, prune={st['pruned']}) | {st['seconds']:.1f}s",
+                flush=True,
+            )
+        for fut in pending_uploads:
+            fut.result()
+
     print(
         f"\nTOTAL ({len(jobs)} packs in {time.perf_counter() - t_all:.1f}s): "
         f"DEM {tot_v1_dem:.2f} -> {tot_riesz_dem:.2f} MB ({100 * tot_riesz_dem / max(tot_v1_dem, 1e-6):.1f}% v1) | "
-        f"Total {tot_v1:.2f} -> {tot_out:.2f} MB",
+        f"Visual {tot_vis:.2f} MB | Total {tot_v1:.2f} -> {tot_out:.2f} MB",
         flush=True,
     )
 
