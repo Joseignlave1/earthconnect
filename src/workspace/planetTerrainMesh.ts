@@ -1,4 +1,5 @@
-import { createMesh, type Vec3 } from '../shader-test/geometry.ts'
+import { createMesh, sphericalNormal, type Vec3 } from '../shader-test/geometry.ts'
+import { buildPickingBlocks } from '../shader-test/gridPicking.ts'
 import { elevationAt, poleElevations, type Terrain } from '../shader-test/terrain.ts'
 import { bodyRadius } from './solarSystem.ts'
 
@@ -12,41 +13,61 @@ export const PLANET_TERRAIN_SETTINGS = {
 
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value))
 
-function normalAt(longitude: number, latitude: number): Vec3 {
-  if (Math.abs(latitude) === Math.PI / 2) return [0, Math.sign(latitude), 0]
-  const c = Math.cos(latitude)
-  return [c * Math.sin(longitude), Math.sin(latitude), c * Math.cos(longitude)]
-}
-
-const planetColumns = 512,
-  planetRows = 256
-let sharedPlanetGrid: ReturnType<typeof createMesh> | undefined
-
-function getPlanetGrid() {
-  return (sharedPlanetGrid ??= createMesh(planetColumns, planetRows))
-}
-
-export type PlanetTerrain = ReturnType<typeof buildPlanetTerrain>
-
-export function buildPlanetTerrain(body: TerrainBody, terrain: Terrain, retainElevation = true) {
-  const { relief } = PLANET_TERRAIN_SETTINGS[body]
-  const radius = bodyRadius(body)
-  const columns = planetColumns,
-    rows = planetRows
-  const { uv, indices } = getPlanetGrid()
+/** Standalone geographic elevation sampler closing both poles consistently with the DEM. */
+export function createPlanetElevationSampler(terrain: Terrain) {
   const [south, north] = poleElevations(terrain)
-  const readElevation = (longitude: number, latitude: number) => {
+  return (longitude: number, latitude: number) => {
     if (latitude <= -Math.PI / 2) return south
     if (latitude >= Math.PI / 2) return north
     return elevationAt(terrain, longitude, latitude)
   }
-  const positions = new Float32Array((uv.length / 2) * 3)
-  for (let vertex = 0; vertex < uv.length / 2; vertex++) {
+}
+
+export type PlanetPickingMesh = {
+  radius: number
+  columns: number
+  rows: number
+  positions: Float32Array
+  indices: ArrayLike<number>
+  blocks: ReturnType<typeof buildPickingBlocks>
+  positionAt: (longitude: number, latitude: number) => Vec3
+}
+
+/** Compute a single displaced 3D surface point without building the full picking mesh. */
+export function samplePlanetPosition(body: TerrainBody, terrain: Terrain, longitude: number, latitude: number): Vec3 {
+  const { relief } = PLANET_TERRAIN_SETTINGS[body]
+  const radius = bodyRadius(body)
+  const elevation =
+    Math.abs(latitude) < Math.PI / 2
+      ? elevationAt(terrain, longitude, latitude)
+      : createPlanetElevationSampler(terrain)(longitude, latitude)
+  const magnitude = radius + (elevation * relief) / 1000
+  const [x, y, z] = sphericalNormal(longitude, latitude)
+  return [magnitude * x, magnitude * y, magnitude * z]
+}
+
+/**
+ * Build a 512x256 CPU picking and marker-placement mesh for Moon/Mars.
+ * GPU rendering uses DEM-displaced cube-sphere patches; this mesh accelerates
+ * ray/triangle picking and marker coordinate interpolation on the CPU.
+ */
+export function buildPlanetPickingMesh(body: TerrainBody, terrain: Terrain): PlanetPickingMesh {
+  const { relief } = PLANET_TERRAIN_SETTINGS[body]
+  const radius = bodyRadius(body)
+  const { columns, rows, uv, indices } = createMesh()
+  const readElevation = createPlanetElevationSampler(terrain)
+  const vertexCount = uv.length / 2
+  const positions = new Float32Array(vertexCount * 3)
+  for (let vertex = 0; vertex < vertexCount; vertex++) {
     const longitude = (uv[vertex * 2] - 0.5) * 2 * Math.PI
     const latitude = (uv[vertex * 2 + 1] - 0.5) * Math.PI
     const magnitude = radius + (readElevation(longitude, latitude) * relief) / 1000
-    const [x, y, z] = normalAt(longitude, latitude)
-    positions.set([magnitude * x, magnitude * y, magnitude * z], vertex * 3)
+    const o = vertex * 3
+    const pole = Math.abs(latitude) === Math.PI / 2
+    const cosLatitude = pole ? 0 : Math.cos(latitude)
+    positions[o] = magnitude * (pole ? 0 : cosLatitude * Math.sin(longitude))
+    positions[o + 1] = magnitude * (pole ? Math.sign(latitude) : Math.sin(latitude))
+    positions[o + 2] = magnitude * (pole ? 0 : cosLatitude * Math.cos(longitude))
   }
 
   const positionAt = (longitude: number, latitude: number): Vec3 => {
@@ -68,24 +89,7 @@ export function buildPlanetTerrain(body: TerrainBody, terrain: Terrain, retainEl
     }
     return [interpolate(0), interpolate(1), interpolate(2)]
   }
-  const blocks: { x: number; y: number; endX: number; endY: number; min: Vec3; max: Vec3 }[] = []
-  for (let y = 0; y < rows; y += 8)
-    for (let x = 0; x < columns; x += 8) {
-      const endX = Math.min(x + 8, columns),
-        endY = Math.min(y + 8, rows)
-      const min: Vec3 = [Infinity, Infinity, Infinity],
-        max: Vec3 = [-Infinity, -Infinity, -Infinity]
-      for (let row = y; row <= endY; row++)
-        for (let col = x; col <= endX; col++) {
-          const i = (row * (columns + 1) + col) * 3
-          for (let axis = 0; axis < 3; axis++) {
-            const value = positions[i + axis]
-            if (value < min[axis]) min[axis] = value
-            if (value > max[axis]) max[axis] = value
-          }
-        }
-      blocks.push({ x, y, endX, endY, min, max })
-    }
+  const blocks = buildPickingBlocks(positions, columns, rows)
 
   return {
     radius,
@@ -94,7 +98,18 @@ export function buildPlanetTerrain(body: TerrainBody, terrain: Terrain, retainEl
     positions,
     indices,
     blocks,
-    elevationAt: retainElevation ? readElevation : () => 0,
     positionAt,
+  }
+}
+
+export type PlanetTerrain = PlanetPickingMesh & {
+  elevationAt: (longitude: number, latitude: number) => number
+}
+
+/** Build the picking mesh together with an elevation reader for CPU tests. */
+export function buildPlanetTerrain(body: TerrainBody, terrain: Terrain): PlanetTerrain {
+  return {
+    ...buildPlanetPickingMesh(body, terrain),
+    elevationAt: createPlanetElevationSampler(terrain),
   }
 }

@@ -1,5 +1,6 @@
 import { PLANET_SHADER_RESERVED_NAMES } from '../earth-score/planetShaderSchema.ts'
-import { canonicalPoint } from './planetaryPointCache.ts'
+import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
+import { wgslTokens } from '../earth-score/wgslLex.ts'
 import { startWgslLanguageServer } from './wgslLanguageServer.ts'
 
 const functions = { moon_point: 'moon', mars_point: 'mars' } as const
@@ -28,49 +29,14 @@ type Point = readonly [offset: number, line: number, column: number]
 type Ast = { kind: string; type: 'Node' | 'Token'; start: Point; end: Point; children?: Ast[] }
 type NumberValue = { value: number; type: 'abstract' | 'f32' | 'other' }
 const runtimeBindings = new Set(['ConstantDeclaration', 'LetDeclaration', 'VariableDeclaration', 'OverrideDeclaration'])
-const startIdentifier = /[_\p{XID_Start}]/u
-const continueIdentifier = /[_\p{XID_Continue}]/u
-const lineBreak = /[\n\v\f\r\u0085\u2028\u2029]/
 
 // A lexical gate only: the AST determines whether a name is a call or binding.
 export function mentionsPlanetaryName(source: string) {
   if (!source.includes('moon_point') && !source.includes('mars_point')) return -1
-  let blockDepth = 0
-  let identifier = ''
-  let first = -1
-  function finish(offset: number) {
-    if (Object.hasOwn(functions, identifier)) first = offset - identifier.length
-    identifier = ''
+  for (const { text, offset } of wgslTokens(source)) {
+    if (Object.hasOwn(functions, text)) return offset
   }
-  for (let index = 0; index < source.length; ) {
-    const pair = source.slice(index, index + 2)
-    if (pair === '/*') {
-      finish(index)
-      if (first >= 0) break
-      blockDepth++
-      index += 2
-    } else if (blockDepth > 0) {
-      if (pair === '*/') {
-        blockDepth--
-        index += 2
-      } else index++
-    } else if (pair === '//') {
-      finish(index)
-      if (first >= 0) break
-      while (index < source.length && !lineBreak.test(source[index])) index++
-    } else {
-      const char = String.fromCodePoint(source.codePointAt(index)!)
-      if ((identifier ? continueIdentifier : startIdentifier).test(char)) {
-        identifier += char
-      } else {
-        finish(index)
-        if (first >= 0) break
-      }
-      index += char.length
-    }
-  }
-  if (first < 0) finish(source.length)
-  return first
+  return -1
 }
 
 function children(node: Ast | undefined) {
@@ -87,75 +53,113 @@ function expressionAfterEqual(node: Ast) {
   return equal >= 0 ? parts.slice(equal + 1).find(child => child.type === 'Node') : undefined
 }
 
+function hexadecimalFloat(text: string): NumberValue {
+  const [mantissa, rawExp] = text.slice(2).toLowerCase().split('p')
+  let type: NumberValue['type'] = 'abstract'
+  let exponentText = rawExp
+  if (exponentText !== undefined) {
+    const expSuffix = exponentText.at(-1)
+    if (expSuffix === 'f' || expSuffix === 'h') {
+      type = expSuffix === 'f' ? 'f32' : 'other'
+      exponentText = exponentText.slice(0, -1)
+    }
+  }
+  const [whole, fraction = ''] = mantissa.split('.')
+  const hexFraction = [...fraction].reduceRight((rest, digit) => (rest + parseInt(digit, 16)) / 16, 0)
+  const exponent = exponentText === undefined ? 0 : Number(exponentText)
+  const value = (Number.parseInt(whole || '0', 16) + hexFraction) * 2 ** exponent
+  return { type, value: type === 'f32' ? Math.fround(value) : value }
+}
+
 function numericLiteral(text: string, floating: boolean): NumberValue {
+  if (floating && /^0x/i.test(text)) return hexadecimalFloat(text)
   const suffix = text.at(-1)?.toLowerCase()
   const explicit = floating ? suffix === 'f' || suffix === 'h' : suffix === 'i' || suffix === 'u'
   const type = !explicit ? 'abstract' : suffix === 'f' ? 'f32' : 'other'
   const digits = explicit ? text.slice(0, -1) : text
-  let value = Number(digits)
-  if (floating && digits.toLowerCase().startsWith('0x')) {
-    const [mantissa, exponent] = digits.slice(2).toLowerCase().split('p')
-    const [whole, fraction = ''] = mantissa.split('.')
-    const hexFraction = [...fraction].reduceRight((rest, digit) => (rest + parseInt(digit, 16)) / 16, 0)
-    value = (Number.parseInt(whole || '0', 16) + hexFraction) * 2 ** Number(exponent)
-  }
+  const value = Number(digits)
   return { type, value: type === 'f32' ? Math.fround(value) : value }
 }
 
-export function readPlanetaryCalls(source: string, syntaxTree: string): readonly PlanetaryCall[] {
-  const tree = JSON.parse(syntaxTree) as Ast
-  const bytes = new TextEncoder().encode(source)
-  const decoder = new TextDecoder(undefined, { ignoreBOM: true })
-  if (tree.kind !== 'SourceFile' || tree.end[0] !== bytes.length) {
-    throw new Error('The WGSL syntax tree does not match this shader revision.')
-  }
-  const offsets = [0]
-  for (let index = 0; index < bytes.length; index++) {
-    if (bytes[index] === 10) offsets.push(index + 1)
-  }
-  const lineStarts = source.split('\n').reduce<number[]>(
-    (starts, line) => {
-      starts.push(starts[starts.length - 1] + line.length + 1)
-      return starts
-    },
-    [0],
-  )
-  const sourceOffset = ([offset, line]: Point) =>
-    lineStarts[line] + decoder.decode(bytes.subarray(offsets[line], offset)).length
-  const text = (node: Ast) => decoder.decode(bytes.subarray(node.start[0], node.end[0]))
-  function range(node: Ast): Range {
-    const [start, line] = node.start
-    const end = node.end[1] === line ? node.end[0] : offsets[line + 1] - 1
-    return {
-      line: line + 1,
-      column: decoder.decode(bytes.subarray(offsets[line], start)).length + 1,
-      length: Math.max(1, decoder.decode(bytes.subarray(start, end)).length),
+function declarationName(node: Ast) {
+  return branch(branch(node, 'Name'), 'Identifier')
+}
+
+function pathParts(node: Ast | undefined) {
+  return children(branch(node, 'Path')).filter(child => child.kind === 'Identifier')
+}
+
+class PlanetaryAst {
+  private readonly decoder = new TextDecoder(undefined, { ignoreBOM: true })
+  private readonly tree: Ast
+  private readonly bytes: Uint8Array
+  private readonly byteLineStarts = [0]
+  private readonly lineStarts = [0]
+  private readonly globals = new Map<string, Ast>()
+  private readonly calls: PlanetaryCall[] = []
+  private readonly diagnostics: Diagnostic[] = []
+
+  constructor(source: string, tree: Ast) {
+    this.tree = tree
+    this.bytes = new TextEncoder().encode(source)
+    if (tree.kind !== 'SourceFile' || tree.end[0] !== this.bytes.length) {
+      throw new Error('The WGSL syntax tree does not match this shader revision.')
+    }
+    for (let index = 0; index < this.bytes.length; index++) {
+      if (this.bytes[index] === 10) this.byteLineStarts.push(index + 1)
+    }
+    let nextLine = 0
+    for (const line of source.split('\n')) {
+      nextLine += line.length + 1
+      this.lineStarts.push(nextLine)
+    }
+    for (const node of children(tree)) {
+      const identifier = declarationName(node)
+      if (identifier) this.globals.set(this.text(identifier), node)
     }
   }
-  const name = (node: Ast) => branch(branch(node, 'Name'), 'Identifier')
-  const pathParts = (node: Ast | undefined) =>
-    children(branch(node, 'Path')).filter(child => child.kind === 'Identifier')
-  function simplePath(node: Ast | undefined) {
+
+  readCalls() {
+    this.visit(this.tree, [])
+    if (this.diagnostics.length) throw new PlanetaryAnalysisError(this.diagnostics)
+    return this.calls
+  }
+
+  private sourceOffset([offset, line]: Point) {
+    return this.lineStarts[line] + this.decoder.decode(this.bytes.subarray(this.byteLineStarts[line], offset)).length
+  }
+
+  private text(node: Ast) {
+    return this.decoder.decode(this.bytes.subarray(node.start[0], node.end[0]))
+  }
+
+  private range(node: Ast): Range {
+    const [start, line] = node.start
+    const end = node.end[1] === line ? node.end[0] : this.byteLineStarts[line + 1] - 1
+    return {
+      line: line + 1,
+      column: this.decoder.decode(this.bytes.subarray(this.byteLineStarts[line], start)).length + 1,
+      length: Math.max(1, this.decoder.decode(this.bytes.subarray(start, end)).length),
+    }
+  }
+
+  private simplePath(node: Ast | undefined) {
     const parts = pathParts(node)
     if (parts.length === 1 && !branch(branch(node, 'Path'), 'TemplateList') && !branch(node, 'TemplateList'))
-      return text(parts[0])
+      return this.text(parts[0])
   }
 
-  const globals = new Map<string, Ast>()
-  for (const node of children(tree)) {
-    const identifier = name(node)
-    if (identifier) globals.set(text(identifier), node)
-  }
-
-  function isFloatType(identifier: string | undefined, seen = new Set<string>()): boolean {
+  private isFloatType(identifier: string | undefined, seen = new Set<string>()): boolean {
     if (identifier === 'f32') return true
     if (!identifier || seen.has(identifier)) return false
     seen.add(identifier)
-    const alias = globals.get(identifier)
-    return alias?.kind === 'TypeAliasDeclaration' && isFloatType(simplePath(branch(alias, 'TypeSpecifier')), seen)
+    const alias = this.globals.get(identifier)
+    return (
+      alias?.kind === 'TypeAliasDeclaration' && this.isFloatType(this.simplePath(branch(alias, 'TypeSpecifier')), seen)
+    )
   }
 
-  function shadows(identifier: string, position: number, ancestors: readonly Ast[]) {
+  private shadows(identifier: string, position: number, ancestors: readonly Ast[]) {
     for (const scope of ancestors) {
       const definitions =
         scope.kind === 'FunctionDeclaration'
@@ -167,8 +171,8 @@ export function readPlanetaryCalls(source: string, syntaxTree: string): readonly
               : []
       if (
         definitions.some(definition => {
-          const declaration = name(definition)
-          return declaration && definition.end[0] <= position && text(declaration) === identifier
+          const declaration = declarationName(definition)
+          return declaration && definition.end[0] <= position && this.text(declaration) === identifier
         })
       )
         return true
@@ -176,117 +180,112 @@ export function readPlanetaryCalls(source: string, syntaxTree: string): readonly
     return false
   }
 
-  function numeric(node: Ast | undefined, ancestors: readonly Ast[], seen: Set<string>): NumberValue | undefined {
+  private numeric(node: Ast | undefined, ancestors: readonly Ast[], seen: Set<string>): NumberValue | undefined {
     if (!node) return
     switch (node.kind) {
       case 'Literal': {
         const token = children(node).find(child => child.kind === 'FloatLiteral' || child.kind === 'IntLiteral')
-        if (token) return numericLiteral(text(token), token.kind === 'FloatLiteral')
+        if (token) return numericLiteral(this.text(token), token.kind === 'FloatLiteral')
         return
       }
       case 'PrefixExpression': {
         if (!branch(node, 'Minus')) return
-        const number = numeric(
-          children(node).find(child => child.type === 'Node'),
-          ancestors,
-          seen,
-        )
+        const operand = children(node).find(child => child.type === 'Node')
+        const number = this.numeric(operand, ancestors, seen)
         if (number) return { ...number, value: -number.value }
         return
       }
       case 'ParenthesisExpression': {
         if (!branch(node, 'ParenthesisRight')) return
-        return numeric(
-          children(node).find(child => child.type === 'Node'),
-          ancestors,
-          seen,
-        )
+        const expression = children(node).find(child => child.type === 'Node')
+        return this.numeric(expression, ancestors, seen)
       }
-      case 'IdentExpression': {
-        const identifier = simplePath(node)
-        if (!identifier || seen.has(identifier) || shadows(identifier, node.start[0], ancestors)) return
-        const constant = globals.get(identifier)
-        if (constant?.kind !== 'ConstantDeclaration') return
-        seen.add(identifier)
-        // A module initializer resolves names in module scope, regardless of
-        // which local scope uses the constant.
-        const value = numeric(expressionAfterEqual(constant), [], seen)
-        const annotation = branch(constant, 'TypeSpecifier')
-        if (!value || !annotation) return value
-        if (value.type !== 'other' && isFloatType(simplePath(annotation))) {
-          return { type: 'f32', value: Math.fround(value.value) }
-        }
-        return
-      }
+      case 'IdentExpression':
+        return this.constantValue(node, ancestors, seen)
       default:
         return
     }
   }
 
-  const calls: PlanetaryCall[] = []
-  const diagnostics: Diagnostic[] = []
-  function fail(node: Ast, message: string) {
-    diagnostics.push({ ...range(node), severity: 'error', message })
+  private constantValue(node: Ast, ancestors: readonly Ast[], seen: Set<string>): NumberValue | undefined {
+    const identifier = this.simplePath(node)
+    if (!identifier || seen.has(identifier) || this.shadows(identifier, node.start[0], ancestors)) return
+    const constant = this.globals.get(identifier)
+    if (constant?.kind !== 'ConstantDeclaration') return
+    seen.add(identifier)
+    // Module initializers resolve names in module scope, regardless of where the constant is used.
+    const value = this.numeric(expressionAfterEqual(constant), [], seen)
+    const annotation = branch(constant, 'TypeSpecifier')
+    if (!value || !annotation) return value
+    if (value.type !== 'other' && this.isFloatType(this.simplePath(annotation))) {
+      return { type: 'f32', value: Math.fround(value.value) }
+    }
   }
 
-  function visit(node: Ast, ancestors: Ast[]) {
-    const declaration = name(node)
-    if (declaration && node.kind !== 'StructMember' && PLANET_SHADER_RESERVED_NAMES.has(text(declaration))) {
-      fail(declaration, `${text(declaration)} is reserved for planetary sampling.`)
+  private fail(node: Ast, message: string) {
+    this.diagnostics.push({ ...this.range(node), severity: 'error', message })
+  }
+
+  private visit(node: Ast, ancestors: Ast[]) {
+    const declaration = declarationName(node)
+    if (declaration && node.kind !== 'StructMember' && PLANET_SHADER_RESERVED_NAMES.has(this.text(declaration))) {
+      this.fail(declaration, `${this.text(declaration)} is reserved for planetary sampling.`)
     }
-    if (node.kind === 'FunctionCall') {
-      const callee = branch(node, 'IdentExpression')
-      const calleePath = pathParts(callee)
-      const token = calleePath.at(-1)
-      const label = token && text(token)
-      if (label && Object.hasOwn(functions, label)) {
-        const argumentsNode = branch(node, 'Arguments')
-        const argumentsList = children(argumentsNode).filter(child => child.type === 'Node')
-        const close = branch(argumentsNode, 'ParenthesisRight')
-        if (simplePath(callee) !== label) {
-          fail(token, `Call ${label} directly, without a namespace or type arguments.`)
-        } else if (argumentsList.length !== 2 || !close) {
-          fail(token, `${label} requires exactly two arguments, latitude and longitude.`)
-        } else {
-          const coordinates = argumentsList.map((argument, index) => {
-            const number = numeric(argument, ancestors, new Set())
-            const axis = index === 0 ? 'Latitude' : 'Longitude'
-            const limit = index === 0 ? 90 : 180
-            if (!number || number.type === 'other' || !Number.isFinite(number.value)) {
-              fail(
-                argument,
-                `${axis} must be a finite numeric literal or a module-scope numeric const that converts to f32.`,
-              )
-              return
-            }
-            if (Math.abs(number.value) > limit) {
-              fail(argument, `${axis} must be between ${-limit}° and ${limit}°.`)
-              return
-            }
-            return number.value
-          })
-          const [latitude, longitude] = coordinates
-          if (latitude !== undefined && longitude !== undefined) {
-            calls.push({
-              ...range(token),
-              offset: sourceOffset(token.start),
-              endOffset: sourceOffset(close.end),
-              ...canonicalPoint({ body: functions[label as keyof typeof functions], latitude, longitude }),
-            })
-          }
-        }
-      }
-    }
+    if (node.kind === 'FunctionCall') this.readCall(node, ancestors)
     ancestors.push(node)
     for (const child of children(node)) {
-      if (child.type === 'Node') visit(child, ancestors)
+      if (child.type === 'Node') this.visit(child, ancestors)
     }
     ancestors.pop()
   }
 
-  visit(tree, [])
-  if (diagnostics.length) throw new PlanetaryAnalysisError(diagnostics)
-  return calls
+  private readCall(node: Ast, ancestors: readonly Ast[]) {
+    const callee = branch(node, 'IdentExpression')
+    const token = pathParts(callee).at(-1)
+    if (!token) return
+    const label = this.text(token)
+    if (!Object.hasOwn(functions, label)) return
+    if (this.simplePath(callee) !== label) {
+      this.fail(token, `Call ${label} directly, without a namespace or type arguments.`)
+      return
+    }
+    const argumentsNode = branch(node, 'Arguments')
+    const argumentsList = children(argumentsNode).filter(child => child.type === 'Node')
+    const close = branch(argumentsNode, 'ParenthesisRight')
+    if (argumentsList.length !== 2 || !close) {
+      this.fail(token, `${label} requires exactly two arguments, latitude and longitude.`)
+      return
+    }
+    const latitude = this.coordinate(argumentsList[0], ancestors, 'Latitude', 90)
+    const longitude = this.coordinate(argumentsList[1], ancestors, 'Longitude', 180)
+    if (latitude === undefined || longitude === undefined) return
+    this.calls.push({
+      ...this.range(token),
+      offset: this.sourceOffset(token.start),
+      endOffset: this.sourceOffset(close.end),
+      ...canonicalPoint({ body: functions[label as keyof typeof functions], latitude, longitude }),
+    })
+  }
+
+  private coordinate(argument: Ast, ancestors: readonly Ast[], axis: string, limit: number) {
+    const number = this.numeric(argument, ancestors, new Set())
+    if (!number || number.type === 'other' || !Number.isFinite(number.value)) {
+      this.fail(
+        argument,
+        `${axis} must be a finite numeric literal or a module-scope numeric const that converts to f32.`,
+      )
+      return
+    }
+    if (Math.abs(number.value) > limit) {
+      this.fail(argument, `${axis} must be between ${-limit}° and ${limit}°.`)
+      return
+    }
+    return number.value
+  }
+}
+
+export function readPlanetaryCalls(source: string, syntaxTree: string): readonly PlanetaryCall[] {
+  return new PlanetaryAst(source, JSON.parse(syntaxTree) as Ast).readCalls()
 }
 
 type Server = Awaited<ReturnType<typeof startWgslLanguageServer>>

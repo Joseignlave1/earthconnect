@@ -1,8 +1,15 @@
 # earthconnect
 
 Earth Connect compares Moon and Mars sites with conditions on Earth. Run
-`npm install` and `npm run dev`, then open the shared sky workspace at
-[localhost:5173](http://localhost:5173/). The same workspace opens at `/find`.
+`npm install` and `npm run dev`, then open [localhost:5173](http://localhost:5173/)
+for the live WebGPU hero view or [`/find`](http://localhost:5173/find) to jump
+straight into the shared sky workspace.
+
+The landing view at `/` stages Mars, Earth, and the Moon directly on the shared
+WebGPU planetary renderer with curated twilight lighting, a live GPU analogue
+heatmap on Earth, and an orbital bridge arc connecting Jezero Crater to its peak
+Earth analogue—transitioning seamlessly into `/find` over the same warm GPU
+context after the initial startup load.
 
 ## WebGPU renderer & data
 
@@ -17,8 +24,9 @@ geometry, picking, terrain decoding, and score data.
   upper-tail Magma color calibration.
 - **Planetary terrain & virtual tiles:** GEBCO 2026 Earth elevation + coast
   distance (`rg32float`), Moon/Mars 4K ECT2 DEMs (`rg8unorm`), 8K global albedo
-  textures, and regional 500 m Earth / 24K Moon & Mars ECVT1 virtual tile packs
-  streamed on demand into GPU LRU texture pools. Source credits are in
+  textures, and ECV3 virtual tile packs for Earth, Moon, and Mars. The packs
+  stream AVIF imagery and 10-bit elevation tiles into GPU LRU texture pools,
+  with Earth imagery reaching 61 m per pixel. Source credits are in
   [public/textures/CREDITS.txt](public/textures/CREDITS.txt).
 - **Lighting & inspection:** Sun position is computed locally from the load
   timestamp; Shift-hover (or Shift-click to lock) opens an optical loupe over
