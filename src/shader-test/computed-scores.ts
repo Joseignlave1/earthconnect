@@ -6,10 +6,12 @@ import { GRID_COLS, GRID_ROWS, parseSiteKey, type ScoreLayout } from '../earth-s
 import { WORKGROUP_SIZE } from '../earth-score/manifest.ts'
 import {
   computedScoreLayout,
+  decodeScorePeaks,
   maxBatchLayers,
   scoreMipCount,
   tileCells,
   type ScoreBatch as Batch,
+  type ScorePeak,
 } from './computed-score-layout.ts'
 import { createAsyncDeviceCache, createDeviceCache, uploadBuffer } from './gpu.ts'
 import { getGpuWorkScheduler } from './gpuWorkScheduler.ts'
@@ -174,6 +176,8 @@ function rowBytes(width: number) {
 type ComputedMap = {
   textures: ScoreTextures
   histogram: Uint32Array<ArrayBuffer>
+  /** One regional maximum per half MODIS tile, highest score first. */
+  peaks: readonly ScorePeak[]
   bestAddress: number | null
   bytes: number
 }
@@ -346,19 +350,8 @@ function encodeScoreMips(
 
 function readScoreStatistics(data: ArrayBuffer, textures: ScoreTextures, bytes: number): ComputedMap {
   const counts = new Uint32Array(data, 0, bins).slice()
-  const peaks = new Uint32Array(data, histogramBytes)
-  let bestCode = 0,
-    bestAddress: number | null = null
-  for (const [half, peak] of peaks.entries()) {
-    if (!peak) continue
-    const code = (peak >>> 16) - 1
-    // Iterating in address order preserves the first maximum on ties.
-    if (bestAddress === null || code > bestCode) {
-      bestCode = code
-      bestAddress = (half >>> 1) * tileCells + (half % 2) * 65536 + 65535 - (peak & 65535)
-    }
-  }
-  return { textures, histogram: counts, bestAddress, bytes }
+  const peaks = decodeScorePeaks(new Uint32Array(data, histogramBytes))
+  return { textures, histogram: counts, peaks, bestAddress: peaks[0]?.address ?? null, bytes }
 }
 
 type MapConfig = { bankSize: number; bankCount: number; sites: number }

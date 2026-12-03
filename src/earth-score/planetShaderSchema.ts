@@ -265,6 +265,34 @@ const bodies: Record<Body, BodySchema> = {
   moon: compileBodySchema(moon),
   mars: compileBodySchema(mars),
 }
+
+/** Transport-independent metadata; copies cannot mutate the compiled shader schema. */
+export const PLANET_SHADER_FIELD_GROUPS: Readonly<
+  Record<
+    Body,
+    readonly Readonly<{
+      group: string
+      fields: readonly Readonly<Pick<Field, 'name' | 'id' | 'unit' | 'description'>>[]
+    }>[]
+  >
+> = Object.freeze({
+  moon: describeBody('moon'),
+  mars: describeBody('mars'),
+})
+
+function describeBody(body: Body) {
+  return Object.freeze(
+    bodies[body].groups.map(({ name: group, fields }) =>
+      Object.freeze({
+        group,
+        fields: Object.freeze(
+          fields.map(({ name, id, unit, description }) => Object.freeze({ name, id, unit, description })),
+        ),
+      }),
+    ),
+  )
+}
+
 const types = Array.from(
   new Map(
     Object.values(bodies)
@@ -420,6 +448,17 @@ export function packPlanetaryShaderPoints(samples: readonly PlanetaryShaderSampl
     packed.set(values, row + HEADER.size)
   }
   return packed
+}
+
+/** A sample's values by `group.field`, exactly as score shaders see them; null where missing. */
+export function planetaryShaderMeasurements(sample: PlanetaryShaderSample) {
+  const point = normalizedPoint(sample)
+  return point.schema.groups.flatMap(group =>
+    group.fields.map(field => {
+      const value = point.values[field.valueIndex]
+      return { field: `${group.name}.${field.name}`, value: value === missing ? null : value, unit: field.unit }
+    }),
+  )
 }
 
 /** Create a typed, self-contained WGSL expression that captures a live point. */

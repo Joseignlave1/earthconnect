@@ -9,6 +9,7 @@ import { createLayout, PIXELS_PER_SITE, type ChunkLayout, type ScoreLayout } fro
 import { parseManifest, WORKGROUP_SIZE, type FieldEncoding, type ScoreFeature, type ScoreManifest } from './manifest.ts'
 import { createQueryShaderSource, type EarthQuery } from './query.ts'
 import { createLookup } from './scoring.ts'
+import { createCellReader, type EarthCellValues } from './read-cells.ts'
 
 export {
   DEFAULT_SCORE_SHADER,
@@ -30,6 +31,8 @@ export { buildEarthQuery } from './query.ts'
 export type { EarthQuery, EarthQueryCriterion } from './query.ts'
 export { SCORE_MAX, SCORE_MISSING, SOURCE_MISSING, sourceCodeWGSL } from './scoring.ts'
 export type { ScoreAddress, ChunkLayout, ScoreLayout } from './layout.ts'
+export { MAX_CELL_READS } from './read-cells.ts'
+export type { EarthCellValues, ScoreShaderFieldName } from './read-cells.ts'
 export type { FieldEncoding, ScoreFeature } from './manifest.ts'
 
 export type ScoreChunk = Readonly<
@@ -49,6 +52,11 @@ export type EarthScore = Readonly<{
   queryShaderSource(query: EarthQuery): string
   /** Compile and dispatch a WGSL module with an EarthCell scoring function. */
   dispatchShader(source: string, signal?: AbortSignal, points?: PlanetaryShaderData): Promise<void>
+  /**
+   * Read the measurement and coverage fields of up to MAX_CELL_READS cells by global address, in
+   * input order. A field is null where the source has no data; an address outside the dataset is null.
+   */
+  readCells(addresses: readonly number[], signal?: AbortSignal): Promise<(EarthCellValues | null)[]>
   /** Invalidate this instance's buffers. The caller still owns its GPUDevice. */
   destroy(): void
 }>
@@ -509,6 +517,7 @@ function createShaderDispatcher(
       })
     },
     dispatchPackedShader,
+    activeWork,
     destroy() {
       work = undefined
       standalone.clear()
@@ -583,6 +592,7 @@ export async function loadEarthScore(
       },
       dispatchShader: dispatcher.dispatchShader,
       dispatchPackedShader: dispatcher.dispatchPackedShader,
+      readCells: createCellReader(device, layout, fields, dispatcher.activeWork),
       queryShaderSource(query: EarthQuery) {
         const limits = device.limits
         return createQueryShaderSource(

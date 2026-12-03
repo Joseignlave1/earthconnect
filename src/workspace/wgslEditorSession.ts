@@ -48,10 +48,14 @@ export type WgslEditorProps = {
   vim: boolean
   insertion?: { id: number; fileId: string; text: string }
   onInserted?: (id: number) => void
+  /** Receives the layout's preview commands once it is ready, and null when it is disposed. */
+  onWorkbench?: (commands: WorkbenchCommands | null) => void
   diagnostics?: readonly WgslDiagnostic[]
   prelude?: string
   label?: string
 }
+
+export type WorkbenchCommands = { showPreview: (fileId: string) => Promise<void> }
 
 export type WgslEditorState = WgslEditorProps & Required<Pick<WgslEditorProps, 'prelude' | 'label' | 'analyzerEnabled'>>
 
@@ -217,6 +221,7 @@ export class WgslEditorSession {
     if (!this.controller.signal.aborted) {
       bench.renderVisibleEditors()
       this.workbenchReady = true
+      this.getProps().onWorkbench?.({ showPreview: id => bench.showPreview(id) })
       this.getProps().onLayoutReady()
       this.maybeStartAnalyzer()
     }
@@ -472,6 +477,7 @@ export class WgslEditorSession {
   }
 
   dispose() {
+    if (this.workbenchReady) this.getProps().onWorkbench?.(null)
     this.controller.abort()
     this.languageService.dispose()
     this.host.removeEventListener('keydown', this.runFromPreview)

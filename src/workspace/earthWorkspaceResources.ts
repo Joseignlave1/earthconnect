@@ -39,7 +39,7 @@ async function acquireWorldScore(
     const earth = await raceAbort(world.loading, computeSignal)
     return world.publish(async () => {
       computeSignal?.throwIfAborted()
-      const { textures, histogram, bestAddress, bytes } = await prepareFusedComputedScores(
+      const { textures, histogram, peaks, bestAddress, bytes } = await prepareFusedComputedScores(
         device,
         earth,
         shaderSource,
@@ -48,7 +48,7 @@ async function acquireWorldScore(
       )
       return {
         textures,
-        computed: { layout: earth.layout, bestAddress },
+        computed: { layout: earth.layout, bestAddress, peaks },
         distribution: new ScoreDistribution(histogram),
         entries: earth.layout.rows,
         bytes,
