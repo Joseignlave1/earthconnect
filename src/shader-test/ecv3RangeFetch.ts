@@ -273,6 +273,8 @@ async function fetchEcv3RangeWithHedgeAndRetry(
   throw retryRes.error
 }
 
+const ECV3_CDN_PATH_RE = /\/ecv3(?:-v2)?\//
+
 export async function readEcv3PackRange(
   handle: PackHandle,
   start: number,
@@ -280,7 +282,7 @@ export async function readEcv3PackRange(
   signal: AbortSignal,
   opts?: Ecv3RangeFetchOptions,
 ): Promise<ArrayBuffer> {
-  if (handle.kind === 'url' && !handle.fullBlob && !handle.fullBlobPending && handle.url.includes('/ecv3/')) {
+  if (handle.kind === 'url' && !handle.fullBlob && !handle.fullBlobPending && ECV3_CDN_PATH_RE.test(handle.url)) {
     return fetchEcv3RangeWithHedgeAndRetry(ecv3ChunkRangeUrl(handle.url, start, length), signal, opts)
   }
   return readPackRange(handle, start, length, signal)
@@ -328,7 +330,7 @@ export class Ecv3EdgeWarmer {
     lastChunk: number,
     skipChunk: (chunkKey: string) => boolean,
   ) {
-    if (handle.kind !== 'url' || handle.fullBlob || handle.fullBlobPending || !handle.url.includes('/ecv3/')) return
+    if (handle.kind !== 'url' || handle.fullBlob || handle.fullBlobPending || !ECV3_CDN_PATH_RE.test(handle.url)) return
     const now = performance.now()
     let entry = this.pending.get(packKey)
     let added = false

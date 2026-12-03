@@ -96,7 +96,7 @@ export class PlanetTileCache extends Ecv3TileCacheBase<PlanetTileBody> {
   }
 
   protected packUrl(body: PlanetTileBody, packId: number): string {
-    return `${ECV3_CDN_BASE}/ecv3/${body}/${body}-ecv3-p${String(packId).padStart(2, '0')}.ecv3?v=q92h`
+    return `${ECV3_CDN_BASE}/ecv3-v2/${body}/${body}-ecv3-p${String(packId).padStart(2, '0')}.ecv3?v=p2h`
   }
 
   protected demParams(body: PlanetTileBody) {

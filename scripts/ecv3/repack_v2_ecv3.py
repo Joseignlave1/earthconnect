@@ -92,9 +92,6 @@ TPL_IDS = {
     ("height", 128, 256): 19,
 }
 
-_W_SMOOTH = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float32)
-_W_DERIV = np.array([-1.0, -2.0, 0.0, 2.0, 1.0], dtype=np.float32)
-
 
 def pack_key(namespace: str, body: str, pack_id: int) -> str:
     pad = BODY_SPECS[body]["pad"]
@@ -161,18 +158,14 @@ def upload_r2_wrangler(r2_key: str, file_path: Path, cdn_dir: Path) -> None:
 
 
 def height_to_normal(h_m: np.ndarray, dx_m: float, dy_m: float, relief: float) -> np.ndarray:
-    """Exact replica of GPU HeightToNormalEncoder 5x5 Gaussian-derivative kernel."""
-    pad = np.pad(h_m, 2, mode="edge")
-    height, width = h_m.shape
-    gx = np.zeros_like(h_m)
-    gy = np.zeros_like(h_m)
-    for dy in range(-2, 3):
-        ws_y = _W_SMOOTH[dy + 2]
-        wd_y = _W_DERIV[dy + 2]
-        for dx in range(-2, 3):
-            sl = pad[2 + dy : 2 + dy + height, 2 + dx : 2 + dx + width]
-            gx += sl * (_W_DERIV[dx + 2] * ws_y)
-            gy += sl * (_W_SMOOTH[dx + 2] * wd_y)
+    """Separable exact replica of GPU HeightToNormalEncoder 5x5 Gaussian-derivative kernel."""
+    px = np.pad(h_m, ((0, 0), (2, 2)), mode="edge")
+    sx = px[:, :-4] + 4.0 * px[:, 1:-3] + 6.0 * px[:, 2:-2] + 4.0 * px[:, 3:-1] + px[:, 4:]
+    dx = -px[:, :-4] - 2.0 * px[:, 1:-3] + 2.0 * px[:, 3:-1] + px[:, 4:]
+    p_dx = np.pad(dx, ((2, 2), (0, 0)), mode="edge")
+    gx = p_dx[:-4, :] + 4.0 * p_dx[1:-3, :] + 6.0 * p_dx[2:-2, :] + 4.0 * p_dx[3:-1, :] + p_dx[4:, :]
+    p_sx = np.pad(sx, ((2, 2), (0, 0)), mode="edge")
+    gy = -p_sx[:-4, :] - 2.0 * p_sx[1:-3, :] + 2.0 * p_sx[3:-1, :] + p_sx[4:, :]
     nx = -(gx * 0.0078125 * relief) / max(dx_m, 1.0)
     ny = (gy * 0.0078125 * relief) / max(dy_m, 1.0)
     inv = 1.0 / np.sqrt(nx * nx + ny * ny + 1.0)
@@ -308,12 +301,13 @@ def _encode_dual_rgba(
     enc_img: np.ndarray,
     target_w: int,
     q: int,
+    speed: int,
     keep_decoded: bool,
 ) -> tuple[int, int, bytes, dict[int, tuple[bytes, int, int]], np.ndarray | None]:
     rgb_tid = TPL_IDS[("rgb", target_w, TILE_SIZE)]
     alpha_tid = TPL_IDS[("gray", target_w, TILE_SIZE)]
-    r_hdr, r_obu, r_iloc, r_mdat = encode_visual_pillow(enc_img[:, :, :3], "RGB", q)
-    a_hdr, a_obu, a_iloc, a_mdat = encode_visual_pillow(enc_img[:, :, 3], "L", 40)
+    r_hdr, r_obu, r_iloc, r_mdat = encode_visual_pillow(enc_img[:, :, :3], "RGB", q, speed=speed)
+    a_hdr, a_obu, a_iloc, a_mdat = encode_visual_pillow(enc_img[:, :, 3], "L", 40, speed=speed)
     tpl_defs = {rgb_tid: (r_hdr, r_iloc, r_mdat), alpha_tid: (a_hdr, a_iloc, a_mdat)}
     payload = struct.pack("<I", len(r_obu)) + r_obu + a_obu
     flags = FLAG_DUAL_OBU | ((alpha_tid & 0x0F) << 4)
@@ -339,6 +333,7 @@ def _process_visual_tile(task: tuple) -> dict | None:
         orig_obu,
         orig_tpl,
         target_w,
+        speed,
         is_leaf,
         parent_img,
         keep_decoded,
@@ -361,11 +356,11 @@ def _process_visual_tile(task: tuple) -> dict | None:
     )
 
     if mode == "RGBA":
-        out_tid, flags, payload, tpl_defs, decoded = _encode_dual_rgba(enc_img, target_w, q, keep_decoded)
+        out_tid, flags, payload, tpl_defs, decoded = _encode_dual_rgba(enc_img, target_w, q, speed, keep_decoded)
     else:
         kind_name = "gray" if mode == "L" else "rgb"
         out_tid = TPL_IDS[(kind_name, target_w, TILE_SIZE)]
-        hdr, obu, iloc, mdat = encode_visual_pillow(enc_img, mode, q)
+        hdr, obu, iloc, mdat = encode_visual_pillow(enc_img, mode, q, speed=speed)
         if target_w == TILE_SIZE and len(obu) >= len(orig_obu) and orig_tpl[0]:
             hdr, iloc, mdat = orig_tpl
             obu, q, out_tid = orig_obu, orig_q, orig_tid
@@ -403,6 +398,7 @@ def _process_height_tile(task: tuple) -> dict | None:
         orig_tpl,
         aux,
         target_w,
+        speed,
         dx_m,
         dy_m,
         relief,
@@ -456,7 +452,7 @@ def _process_height_tile(task: tuple) -> dict | None:
 
     enc_h = box_downsample_f32(h_src, dst_w, dst_h)
     out_tid = TPL_IDS[("height", dst_w, dst_h)]
-    hdr, obu, iloc, mdat = encode_height10_y4m(enc_h, q, speed=6)
+    hdr, obu, iloc, mdat = encode_height10_y4m(enc_h, q, speed=speed)
 
     decoded_m = None
     if keep_decoded:
@@ -609,6 +605,7 @@ def _run_visual_levels(
     vis_by_lvl: dict[int, list[tuple]],
     orig_tpls: dict[int, tuple[bytes, int, int]],
     target_w: int,
+    speed: int,
     pool: concurrent.futures.ProcessPoolExecutor,
     templates: dict[int, tuple[bytes, int, int]],
     records: list[dict],
@@ -619,25 +616,30 @@ def _run_visual_levels(
     for lvl in sorted(vis_by_lvl.keys()):
         is_leaf = lvl == max_lvl and lvl > 0
         keep_dec = lvl == max_lvl - 1
-        tasks = [
-            (
-                tkey,
-                lvl,
-                tx,
-                ty,
-                tid,
-                q,
-                obu,
-                orig_tpls[tid],
-                target_w,
-                is_leaf,
-                parents.get((tx // 2, ty // 2)) if is_leaf else None,
-                keep_dec,
+        futs = [
+            pool.submit(
+                _process_visual_tile,
+                (
+                    tkey,
+                    lvl,
+                    tx,
+                    ty,
+                    tid,
+                    q,
+                    obu,
+                    orig_tpls[tid],
+                    target_w,
+                    speed,
+                    is_leaf,
+                    parents.get((tx // 2, ty // 2)) if is_leaf else None,
+                    keep_dec,
+                ),
             )
             for (tkey, _, _, tx, ty, tid, q, _, obu) in vis_by_lvl[lvl]
         ]
         next_parents: dict[tuple[int, int], np.ndarray] = {}
-        for res in pool.map(_process_visual_tile, tasks, chunksize=max(1, len(tasks) // 32)):
+        for fut in concurrent.futures.as_completed(futs):
+            res = fut.result()
             if res is None:
                 pruned += 1
                 continue
@@ -658,6 +660,7 @@ def _run_height_levels(
     br: int,
     cos_lat: float,
     target_w: int,
+    speed: int,
     pool: concurrent.futures.ProcessPoolExecutor,
     templates: dict[int, tuple[bytes, int, int]],
     records: list[dict],
@@ -671,28 +674,33 @@ def _run_height_levels(
         keep_dec = lvl == max_lvl - 1
         dy_m = (math.pi * spec["radius_m"]) / ((br << lvl) * INNER)
         dx_m = (2.0 * math.pi * spec["radius_m"] * cos_lat) / ((bc << lvl) * INNER)
-        tasks = [
-            (
-                body,
-                tkey,
-                lvl,
-                tx,
-                ty,
-                obu,
-                orig_tpls[tid],
-                aux,
-                target_w,
-                dx_m,
-                dy_m,
-                spec["relief"],
-                is_leaf,
-                parents.get((tx // 2, ty // 2)) if is_leaf else None,
-                keep_dec,
+        futs = [
+            pool.submit(
+                _process_height_tile,
+                (
+                    body,
+                    tkey,
+                    lvl,
+                    tx,
+                    ty,
+                    obu,
+                    orig_tpls[tid],
+                    aux,
+                    target_w,
+                    speed,
+                    dx_m,
+                    dy_m,
+                    spec["relief"],
+                    is_leaf,
+                    parents.get((tx // 2, ty // 2)) if is_leaf else None,
+                    keep_dec,
+                ),
             )
             for (tkey, _, _, tx, ty, tid, _, aux, obu) in dem_by_lvl[lvl]
         ]
         next_parents: dict[tuple[int, int], np.ndarray] = {}
-        for res in pool.map(_process_height_tile, tasks, chunksize=max(1, len(tasks) // 32)):
+        for fut in concurrent.futures.as_completed(futs):
+            res = fut.result()
             if res is None:
                 pruned += 1
                 continue
@@ -705,20 +713,66 @@ def _run_height_levels(
     return pruned
 
 
+def _prefetch_sources(
+    todo: list[tuple[str, int]],
+    cache_dir: Path,
+    workers: int,
+) -> None:
+    if not todo:
+        return
+    missing = [
+        (pack_key("ecv3", body, pid), cache_dir / pack_key("ecv3", body, pid))
+        for body, pid in todo
+        if not (cache_dir / pack_key("ecv3", body, pid)).exists()
+    ]
+    if not missing:
+        print(f"All {len(todo)} source packs already cached in {cache_dir}.", flush=True)
+        return
+    t0 = time.perf_counter()
+    done = 0
+    total_bytes = 0
+    print(f"Prefetching {len(missing)}/{len(todo)} source packs with {workers} parallel streams...", flush=True)
+
+    def download_one(item: tuple[str, Path]) -> int:
+        key, dst = item
+        st, raw = http_fetch(f"{CDN_BASE}/{key}", method="GET")
+        if st != 200:
+            raise RuntimeError(f"Failed GET {key}: HTTP {st}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(".ecv3.part")
+        tmp.write_bytes(raw)
+        tmp.replace(dst)
+        return len(raw)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = [ex.submit(download_one, item) for item in missing]
+        for fut in concurrent.futures.as_completed(futs):
+            total_bytes += fut.result()
+            done += 1
+            if done % 25 == 0 or done == len(missing):
+                dt = max(0.01, time.perf_counter() - t0)
+                print(
+                    f"  [prefetch] {done:3d}/{len(missing)} packs | "
+                    f"{total_bytes / 1e6:6.1f} MB | {total_bytes / 1e6 / dt:5.1f} MB/s ({dt:.1f}s)",
+                    flush=True,
+                )
+
+
 def repack_pack(
     body: str,
     pack_id: int,
+    cache_dir: Path,
     out_dir: Path,
+    speed: int,
     pool: concurrent.futures.ProcessPoolExecutor,
 ) -> dict:
     src_key = pack_key("ecv3", body, pack_id)
     dst_key = pack_key("ecv3-v2", body, pack_id)
+    src_path = cache_dir / src_key
     out_path = out_dir / dst_key
 
     t0 = time.perf_counter()
-    st, raw = http_fetch(f"{CDN_BASE}/{src_key}", method="GET")
-    if st != 200:
-        raise RuntimeError(f"Failed GET {src_key}: HTTP {st}")
+    raw = src_path.read_bytes() if src_path.exists() else http_fetch(f"{CDN_BASE}/{src_key}", method="GET")[1]
 
     hdr_fields, orig_tpls, entries = parse_ecv3_pack(raw)
     bc, br = hdr_fields[6], hdr_fields[7]
@@ -739,8 +793,20 @@ def repack_pack(
 
     templates: dict[int, tuple[bytes, int, int]] = {}
     records: list[dict] = []
-    pruned_vis = _run_visual_levels(vis_by_lvl, orig_tpls, target_w, pool, templates, records)
-    pruned_dem = _run_height_levels(body, dem_by_lvl, orig_tpls, bc, br, cos_lat, target_w, pool, templates, records)
+    pruned_vis = _run_visual_levels(vis_by_lvl, orig_tpls, target_w, speed, pool, templates, records)
+    pruned_dem = _run_height_levels(
+        body,
+        dem_by_lvl,
+        orig_tpls,
+        bc,
+        br,
+        cos_lat,
+        target_w,
+        speed,
+        pool,
+        templates,
+        records,
+    )
 
     new_sz = write_v2_hilbert_pack(out_path, hdr_fields, templates, records)
     return {
@@ -796,21 +862,29 @@ def _drain_uploads(pending: list[concurrent.futures.Future], max_pending: int) -
         pending[:] = list(not_done)
 
 
-def main() -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="R2-to-R2 ECV3 v2 optimizer & Hilbert repacker")
     ap.add_argument("--bodies", default="moon,mars,earth", help="Comma-separated bodies")
     ap.add_argument("--packs", default="", help="Optional comma-separated pack IDs")
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 8)
-    ap.add_argument("--upload-workers", type=int, default=4)
+    ap.add_argument("--pack-concurrency", type=int, default=6, help="Concurrent packs feeding the CPU pool")
+    ap.add_argument("--prefetch-workers", type=int, default=24, help="Parallel HTTP streams for upfront download")
+    ap.add_argument("--upload-workers", type=int, default=8)
+    ap.add_argument("--speed", type=int, default=6, help="AV1 encoder speed preset (6=max comp, 8=fast)")
+    ap.add_argument("--cache-dir", default=str(Path.home() / ".cache/ecv3-v1"))
     ap.add_argument("--out-dir", default="/tmp/ecv3-v2")
     ap.add_argument("--upload", action="store_true", help="Upload to R2 under ecv3-v2/ via wrangler")
     ap.add_argument("--keep-local", action="store_true", help="Keep local files after uploading")
     ap.add_argument("--force", action="store_true", help="Overwrite existing local/R2 ecv3-v2 packs")
-    args = ap.parse_args()
+    return ap
 
+
+def main() -> int:
+    args = _build_arg_parser().parse_args()
     bodies = [b.strip() for b in args.bodies.split(",") if b.strip()]
     pack_filter = {int(x) for x in args.packs.split(",") if x.strip()} if args.packs else None
     targets = list_targets(bodies, pack_filter)
+    cache_dir = Path(args.cache_dir)
     out_dir = Path(args.out_dir)
     cdn_dir = Path(__file__).resolve().parents[2] / "cdn"
 
@@ -822,31 +896,35 @@ def main() -> int:
         and (args.force or args.upload or not (out_dir / pack_key("ecv3-v2", b, p)).exists())
     ]
     skipped = len(targets) - len(todo)
+    _prefetch_sources(todo, cache_dir, args.prefetch_workers)
+
     tot_orig = tot_new = ok = 0
     t_all = time.perf_counter()
     print(
         f"Repacking {len(todo)}/{len(targets)} packs (skipped={skipped}, workers={args.workers}, "
-        f"upload={args.upload})...",
+        f"packs_in_flight={args.pack_concurrency}, speed={args.speed}, upload={args.upload})...",
         flush=True,
     )
     pending_uploads: list[concurrent.futures.Future] = []
     with (
         concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as pool,
+        concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.pack_concurrency)) as pack_pool,
         concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.upload_workers)) as up_pool,
     ):
-        for i, (body, pid) in enumerate(todo, 1):
-            info = repack_pack(body, pid, out_dir, pool)
+        pack_futs = [pack_pool.submit(repack_pack, b, p, cache_dir, out_dir, args.speed, pool) for b, p in todo]
+        for fut in concurrent.futures.as_completed(pack_futs):
+            info = fut.result()
             if args.upload:
                 pending_uploads.append(
                     up_pool.submit(_upload_and_cleanup, info["key"], info["path"], cdn_dir, args.keep_local)
                 )
-                _drain_uploads(pending_uploads, max_pending=args.upload_workers + 2)
+                _drain_uploads(pending_uploads, max_pending=args.upload_workers + 4)
             ok += 1
             tot_orig += info["orig_bytes"]
             tot_new += info["new_bytes"]
             pct = info["new_bytes"] / max(1, info["orig_bytes"]) * 100.0
             print(
-                f"[{i:3d}/{len(todo)}] {info['key']:36s} "
+                f"[{ok:3d}/{len(todo)}] {info['key']:36s} "
                 f"{info['orig_bytes'] / 1e6:5.2f} -> {info['new_bytes'] / 1e6:5.2f} MB ({pct:4.1f}%) | "
                 f"tiles {info['orig_tiles']:4d}->{info['new_tiles']:4d} "
                 f"(prune v={info['pruned_vis']}, d={info['pruned_dem']}, w={info['target_w']}) | "
