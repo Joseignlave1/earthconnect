@@ -296,11 +296,10 @@ def write_ecv3_hilbert(
             used_tids.add((t[5] >> 4) & 0x0F)
     ordered_tids = sorted(tid for tid in used_tids if tid in templates)
 
-    # Sort tiles in Hilbert order within each (level, kind) for range-request locality.
+    # Sort tiles in Hilbert order within each level for 64 KiB chunk locality.
     def _sort_key(item: tuple[int, bytes, int, int, int, int, int]):
         kind, lvl, tx, ty = decode_ecv3_key(item[0])
-        n = 1 << max(1, (max(meta_hdr["base_cols"], meta_hdr["base_rows"]) << lvl).bit_length())
-        return (lvl, hilbert2d(n, tx, ty), kind)
+        return (lvl, hilbert2d(tx, ty, order=10), kind)
 
     tiles_sorted = sorted(tiles, key=_sort_key)
 
