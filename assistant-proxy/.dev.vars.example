@@ -1,0 +1,2 @@
+# Copy to .dev.vars (git-ignored) and put a real key there. Used only by `npm run proxy:dev`.
+OPENAI_API_KEY=sk-your-key-here

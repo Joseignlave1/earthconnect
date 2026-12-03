@@ -49,3 +49,8 @@ exports/
 /public/textures/nasa-deep-star-map.avif
 /public/textures/nasa-deep-star-map.webp
 /public/textures/*.bc7
+
+# Assistant proxy (Cloudflare Worker): local secrets and wrangler state
+.dev.vars*
+!.dev.vars.example
+.wrangler/

@@ -14,6 +14,8 @@
     "format:check": "biome format",
     "fetch:assets": "node scripts/hydrate-assets.mjs",
     "test:assistant": "node --test tests/assistant-tools.test.ts tests/assistant-dispatch.test.ts tests/assistant-host.test.ts tests/assistant-chat.test.ts",
+    "test:proxy": "node --test tests/assistant-proxy.test.ts",
+    "proxy:dev": "npx wrangler@4.129.0 dev --config assistant-proxy/wrangler.toml",
     "gen:wgsl-layouts": "node scripts/generate-wgsl-layouts.mjs",
     "test:shader": "npm run fetch:assets -- render && node --test tests/shader-test.test.ts tests/planet-terrain.test.ts tests/solar-camera.test.ts tests/solar-system.test.ts tests/wgsl-project.test.ts tests/planetary-point-cache.test.ts tests/planetary-shader-analysis.test.ts tests/boot-graph.test.ts tests/quadtree-lod.test.ts tests/wgsl-uniform-layout.test.ts tests/surface-telemetry.test.ts",
     "export:workspace": "node scripts/export-workspace.mjs",
