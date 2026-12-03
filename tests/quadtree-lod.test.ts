@@ -132,3 +132,41 @@ test('Earth quadtree covers 100% of UV area even when hitting MAX_PATCH_INSTANCE
   }
   assert.ok(Math.abs(uvArea - 1.0) < 1e-6, `expected full UV coverage (1.0), got ${uvArea}`)
 })
+
+test('Earth quadtree refines to depth 7 only at extreme close-up while keeping patch count small', () => {
+  const terrain = makeSyntheticTerrain(256, 128, (lon, lat) =>
+    Math.abs(lon) < 0.3 && Math.abs(lat) < 0.3 ? 4500 * Math.abs(Math.sin(lon * 40) * Math.cos(lat * 40)) : 0,
+  )
+  const tree = EarthQuadtree.fromTerrain(terrain)
+  const out = new Float32Array(MAX_PATCH_INSTANCES * EARTH_INSTANCE_FLOATS)
+  const closeCam = { yaw: 0, pitch: 0, distance: 1.02, aspect: 1.6 }
+  const closeCount = tree.selectPatches(out, {
+    matrix: cameraMatrix(closeCam),
+    eye: cameraBasis(closeCam).eye,
+    width: 1920,
+    height: 1080,
+    morph: 1,
+    activeRelief: 1.5,
+  })
+  assert.ok(closeCount > 0 && closeCount < 96, `expected tightly culled close-up patch count, got ${closeCount}`)
+  let minDu = 1
+  for (let i = 0; i < closeCount; i++) {
+    minDu = Math.min(minDu, out[i * EARTH_INSTANCE_FLOATS + 2])
+  }
+  assert.ok(minDu < 1 / 256, `expected depth-7 subdivision at extreme close-up, got minDu=${minDu}`)
+
+  const midCam = { yaw: 0, pitch: 0, distance: 1.15, aspect: 1.6 }
+  const midCount = tree.selectPatches(out, {
+    matrix: cameraMatrix(midCam),
+    eye: cameraBasis(midCam).eye,
+    width: 1920,
+    height: 1080,
+    morph: 1,
+    activeRelief: 6,
+  })
+  let midMinDu = 1
+  for (let i = 0; i < midCount; i++) {
+    midMinDu = Math.min(midMinDu, out[i * EARTH_INSTANCE_FLOATS + 2])
+  }
+  assert.ok(midMinDu >= 1 / 256 - 1e-9, `expected mid-zoom to stay at depth <= 6, got minDu=${midMinDu}`)
+})
