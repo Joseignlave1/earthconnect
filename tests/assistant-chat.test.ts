@@ -186,3 +186,58 @@ test('a saved layout with an unknown tab shape is ignored', () => {
   }
   withStorage(saved, () => assert.equal(loadSavedEditorLayout('score'), undefined))
 })
+
+test('a tool waiting for approval shows its confirmation and resumes with the answer', async () => {
+  const { turns, done, responder } = controlledResponder()
+  const store = createChatStore(responder)
+  const sending = store.send('edit my file')
+  const [turn] = turns
+  turn.startTool('call-1', 'edit_shader')
+  const confirmation = { fileName: 'score.wgsl', edits: [{ oldText: 'a', newText: 'b' }] }
+  const answer = turn.confirm('call-1', confirmation)
+  const waiting = store.getSnapshot().messages[1]
+  assert.deepEqual(waiting.role === 'assistant' && waiting.parts[0], {
+    kind: 'tool',
+    callId: 'call-1',
+    name: 'edit_shader',
+    status: 'awaiting',
+    confirmation,
+  })
+  store.answer('call-1', true)
+  assert.equal(await answer, true)
+  const resumed = store.getSnapshot().messages[1]
+  assert.deepEqual(resumed.role === 'assistant' && resumed.parts[0], {
+    kind: 'tool',
+    callId: 'call-1',
+    name: 'edit_shader',
+    status: 'running',
+  })
+  store.answer('call-1', false)
+  turn.finishTool('call-1', 'cancelled', 'Skipped')
+  const finished = store.getSnapshot().messages[1]
+  assert.equal(
+    finished.role === 'assistant' && finished.parts[0].kind === 'tool' && finished.parts[0].status,
+    'cancelled',
+  )
+  done.resolve()
+  await sending
+})
+
+test('stopping or clearing answers a pending approval with no', async () => {
+  for (const end of ['stop', 'clear'] as const) {
+    const { turns, responder } = controlledResponder()
+    const store = createChatStore(responder)
+    void store.send('edit my file')
+    turns[0].startTool('call-1', 'edit_shader')
+    const answer = turns[0].confirm('call-1', { fileName: 'score.wgsl', edits: [] })
+    store[end]()
+    assert.equal(await answer, false)
+    const reply = store.getSnapshot().messages[1]
+    if (end === 'stop') {
+      assert.equal(reply.role === 'assistant' && reply.parts[0].kind === 'tool' && reply.parts[0].status, 'cancelled')
+    } else {
+      assert.equal(reply, undefined)
+    }
+    assert.equal(await turns[0].confirm('call-2', { fileName: 'x', edits: [] }), false, 'a dead turn never asks')
+  }
+})

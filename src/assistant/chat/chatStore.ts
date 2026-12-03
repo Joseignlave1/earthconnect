@@ -1,10 +1,17 @@
 export type TextPart = { kind: 'text'; text: string }
+/** What the user approves before the assistant changes one of their files. */
+export type EditConfirmation = {
+  fileName: string
+  edits: readonly { oldText: string; newText: string }[]
+}
 export type ToolPart = {
   kind: 'tool'
   callId: string
   name: string
-  status: 'running' | 'ok' | 'error' | 'cancelled'
+  /** `awaiting`: the tool waits for the user to approve `confirmation`. */
+  status: 'running' | 'awaiting' | 'ok' | 'error' | 'cancelled'
   detail?: string
+  confirmation?: EditConfirmation
 }
 export type AssistantPart = TextPart | ToolPart
 
@@ -26,7 +33,10 @@ export type ChatTurn = {
   signal: AbortSignal
   appendText: (delta: string) => void
   startTool: (callId: string, name: string) => void
-  finishTool: (callId: string, ok: boolean, detail?: string) => void
+  /** `cancelled`: the call did not run because the user skipped it; shown as neither success nor failure. */
+  finishTool: (callId: string, outcome: boolean | 'cancelled', detail?: string) => void
+  /** Ask the user to approve a tool call. Resolves false if they skip it, or when the turn is stopped or cleared. */
+  confirm: (callId: string, confirmation: EditConfirmation) => Promise<boolean>
 }
 export type ChatResponder = (turn: ChatTurn) => Promise<void>
 
@@ -39,10 +49,50 @@ function appendText(parts: readonly AssistantPart[], delta: string): AssistantPa
     : [...parts, { kind: 'text', text: delta }]
 }
 
+/** The tool part in a new status, without the confirmation it may have been waiting on. */
+function withStatus(part: ToolPart, status: ToolPart['status']): ToolPart {
+  const next = { ...part, status }
+  delete next.confirmation
+  return next
+}
+
+function finishedStatus(outcome: boolean | 'cancelled'): ToolPart['status'] {
+  return outcome === 'cancelled' ? 'cancelled' : outcome ? 'ok' : 'error'
+}
+
 function cancelRunningTools(parts: readonly AssistantPart[]): AssistantPart[] {
   return parts.map(part =>
-    part.kind === 'tool' && part.status === 'running' ? { ...part, status: 'cancelled' } : part,
+    part.kind === 'tool' && (part.status === 'running' || part.status === 'awaiting')
+      ? withStatus(part, 'cancelled')
+      : part,
   )
+}
+
+function updateToolPart(parts: readonly AssistantPart[], callId: string, change: (part: ToolPart) => ToolPart) {
+  return parts.map(part => (part.kind === 'tool' && part.callId === callId ? change(part) : part))
+}
+
+/** Tool calls waiting for the user's answer. Aborting the turn answers them with false. */
+function createPendingAnswers() {
+  const pending = new Map<string, (approved: boolean) => void>()
+  return {
+    wait(callId: string, signal: AbortSignal) {
+      return new Promise<boolean>(resolve => {
+        const settle = (approved: boolean) => {
+          if (pending.get(callId) !== settle) return
+          pending.delete(callId)
+          signal.removeEventListener('abort', onAbort)
+          resolve(approved)
+        }
+        const onAbort = () => settle(false)
+        pending.set(callId, settle)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    },
+    answer(callId: string, approved: boolean) {
+      pending.get(callId)?.(approved)
+    },
+  }
 }
 
 const notConnected: ChatResponder = async ({ appendText }) => {
@@ -56,7 +106,9 @@ const notConnected: ChatResponder = async ({ appendText }) => {
 export function createChatStore(initialResponder: ChatResponder = notConnected) {
   let state: ChatState = { messages: [], busy: false }
   let responder = initialResponder
+  let resetResponder: (() => void) | undefined
   let controller: AbortController | undefined
+  const answers = createPendingAnswers()
   let nextId = 0
   const listeners = new Set<() => void>()
 
@@ -75,14 +127,18 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
   }
 
   function updateTool(replyId: string, callId: string, change: (part: ToolPart) => ToolPart) {
-    updateReply(replyId, reply => ({
-      ...reply,
-      parts: reply.parts.map(part => (part.kind === 'tool' && part.callId === callId ? change(part) : part)),
-    }))
+    updateReply(replyId, reply => ({ ...reply, parts: updateToolPart(reply.parts, callId, change) }))
   }
 
   function settle(replyId: string, status: AssistantMessage['status'], error?: string) {
     updateReply(replyId, reply => ({ ...reply, status, error, parts: cancelRunningTools(reply.parts) }))
+  }
+
+  async function askUser(replyId: string, callId: string, confirmation: EditConfirmation, signal: AbortSignal) {
+    updateTool(replyId, callId, part => ({ ...part, status: 'awaiting', confirmation }))
+    const approved = await answers.wait(callId, signal)
+    if (!signal.aborted) updateTool(replyId, callId, part => withStatus(part, 'running'))
+    return approved
   }
 
   async function send(text: string) {
@@ -111,10 +167,12 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
           parts: [...message.parts, { kind: 'tool', callId, name, status: 'running' }],
         }))
       },
-      finishTool: (callId, ok, detail) => {
+      finishTool: (callId, outcome, detail) => {
         if (!live()) return
-        updateTool(reply.id, callId, part => ({ ...part, status: ok ? 'ok' : 'error', detail }))
+        updateTool(reply.id, callId, part => ({ ...withStatus(part, finishedStatus(outcome)), detail }))
       },
+      confirm: (callId, confirmation) =>
+        live() ? askUser(reply.id, callId, confirmation, signal) : Promise.resolve(false),
     }
 
     try {
@@ -144,6 +202,7 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
   function clear() {
     controller?.abort()
     controller = undefined
+    resetResponder?.()
     set({ messages: [], busy: false })
   }
 
@@ -158,9 +217,15 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
     send,
     stop,
     clear,
-    /** Replace how replies are produced (the model tool loop, T-06). */
-    setResponder(next: ChatResponder) {
+    /** The user's answer to a tool call in the `awaiting` state. */
+    answer: answers.answer,
+    /**
+     * Replace how replies are produced (the model tool loop, T-06). `reset` forgets the responder's own history and
+     * runs when the conversation is cleared.
+     */
+    setResponder(next: ChatResponder, reset?: () => void) {
       responder = next
+      resetResponder = reset
     },
   }
 }

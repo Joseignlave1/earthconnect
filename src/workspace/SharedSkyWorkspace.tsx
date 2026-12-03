@@ -31,8 +31,11 @@ import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 import { SkyScene, type SceneRun } from './sharedSkyScene.tsx'
 import type { PreviewControl } from './assistantToolHost.ts'
 import { AssistantChat } from '../assistant/chat/AssistantChat.tsx'
+import { connectAssistantChat } from '../assistant/chat/connect.ts'
 import { useAssistantToolHost } from './useAssistantToolHost.ts'
 import './SharedSkyWorkspace.css'
+
+connectAssistantChat()
 
 const WgslEditor = lazy(() => import('./WgslEditor'))
 
