@@ -168,19 +168,13 @@ struct TileSelection {
   dy: vec2f,
   weight: f32,
   mag: f32,
-  curvWeight: f32,
   usedFallback: bool,
 }
 
-struct NormalTileSample {
-  rgb: vec3f,
-  curvature: f32,
-}
-
-fn samplePlanetTileCatmull(sel: TileSelection, layer: i32, allowSharpen: bool) -> vec3f {
+fn samplePlanetAlbedo(sel: TileSelection, allowSharpen: bool) -> vec3f {
   let mag = select(0., sel.mag, allowSharpen);
   if (mag <= .001) {
-    return textureSampleGrad(tilePool, tileSampler, sel.tileUv, layer, sel.dx, sel.dy).rgb;
+    return textureSampleGrad(tilePool, tileSampler, sel.tileUv, i32(sel.slot), sel.dx, sel.dy).rgb;
   }
   let texSize = VIRTUAL_TILE_SIZE;
   let samplePos = sel.tileUv * texSize;
@@ -202,6 +196,7 @@ fn samplePlanetTileCatmull(sel: TileSelection, layer: i32, allowSharpen: bool) -
   let tc3 = clamp((tc1 + 2.) * invTex, vec2f(minUv), vec2f(maxUv));
   let tc12 = clamp((tc1 + w2 / max(w12, vec2f(1e-5))) * invTex, vec2f(minUv), vec2f(maxUv));
 
+  let layer = i32(sel.slot);
   let s0 = textureSampleLevel(tilePool, tileSampler, vec2f(tc12.x, tc0.y), layer, 0.).rgb;
   let s1 = textureSampleLevel(tilePool, tileSampler, vec2f(tc0.x, tc12.y), layer, 0.).rgb;
   let s2 = textureSampleLevel(tilePool, tileSampler, vec2f(tc12.x, tc12.y), layer, 0.).rgb;
@@ -219,71 +214,6 @@ fn samplePlanetTileCatmull(sel: TileSelection, layer: i32, allowSharpen: bool) -
   }
   let base = textureSampleGrad(tilePool, tileSampler, sel.tileUv, layer, sel.dx, sel.dy).rgb;
   return mix(base, sharp, mag);
-}
-
-fn samplePlanetAlbedo(sel: TileSelection, allowSharpen: bool) -> vec3f {
-  return samplePlanetTileCatmull(sel, i32(sel.slot), allowSharpen);
-}
-
-// Sample a normal tile with 5-tap Catmull-Rom magnification and compute gutter-safe DEM
-// mean curvature (div(tn) = dnx/dx - dny/dy: negative in concave crater bowls, positive on rims).
-fn samplePlanetNormal(sel: TileSelection, allowSharpen: bool) -> NormalTileSample {
-  let layer = i32(sel.slot + PLANET_TILE_PAIRS);
-  let invTex = 1. / VIRTUAL_TILE_SIZE;
-  let minUv = .5 * invTex;
-  let maxUv = 1. - minUv;
-  let mag = select(0., sel.mag, allowSharpen);
-  if (mag > .001) {
-    let samplePos = sel.tileUv * VIRTUAL_TILE_SIZE;
-    let tc1 = floor(samplePos - .5) + .5;
-    let f = samplePos - tc1;
-    let f2 = f * f;
-    let f3 = f2 * f;
-
-    let w0 = f2 - .5 * (f3 + f);
-    let w1 = 1.5 * f3 - 2.5 * f2 + 1.;
-    let w3 = .5 * (f3 - f2);
-    let w2 = 1. - w0 - w1 - w3;
-    let w12 = w1 + w2;
-
-    let tc0 = clamp((tc1 - 1.) * invTex, vec2f(minUv), vec2f(maxUv));
-    let tc3 = clamp((tc1 + 2.) * invTex, vec2f(minUv), vec2f(maxUv));
-    let tc12 = clamp((tc1 + w2 / max(w12, vec2f(1e-5))) * invTex, vec2f(minUv), vec2f(maxUv));
-
-    let s0 = textureSampleLevel(tilePool, tileSampler, vec2f(tc12.x, tc0.y), layer, 0.).rgb;
-    let s1 = textureSampleLevel(tilePool, tileSampler, vec2f(tc0.x, tc12.y), layer, 0.).rgb;
-    let s2 = textureSampleLevel(tilePool, tileSampler, vec2f(tc12.x, tc12.y), layer, 0.).rgb;
-    let s3 = textureSampleLevel(tilePool, tileSampler, vec2f(tc3.x, tc12.y), layer, 0.).rgb;
-    let s4 = textureSampleLevel(tilePool, tileSampler, vec2f(tc12.x, tc3.y), layer, 0.).rgb;
-
-    let cw0 = w12.x * w0.y;
-    let cw1 = w0.x * w12.y;
-    let cw2 = w12.x * w12.y;
-    let cw3 = w3.x * w12.y;
-    let cw4 = w12.x * w3.y;
-    let sharp = clamp((s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / (cw0 + cw1 + cw2 + cw3 + cw4), vec3f(0.), vec3f(1.));
-    let curv = ((s3.x - s1.x) - (s4.y - s0.y)) * 2. * sel.curvWeight;
-    if (mag >= .99) {
-      return NormalTileSample(sharp, curv);
-    }
-    let base = textureSampleGrad(tilePool, tileSampler, sel.tileUv, layer, sel.dx, sel.dy).rgb;
-    return NormalTileSample(mix(base, sharp, mag), curv);
-  }
-  let base = textureSampleGrad(tilePool, tileSampler, sel.tileUv, layer, sel.dx, sel.dy).rgb;
-  var curv = 0.;
-  if (allowSharpen && sel.curvWeight > .001) {
-    let stepUv = 1.5 * invTex;
-    let uW = max(minUv, sel.tileUv.x - stepUv);
-    let uE = min(maxUv, sel.tileUv.x + stepUv);
-    let vN = max(minUv, sel.tileUv.y - stepUv);
-    let vS = min(maxUv, sel.tileUv.y + stepUv);
-    let nN = textureSampleLevel(tilePool, tileSampler, vec2f(sel.tileUv.x, vN), layer, 0.).y;
-    let nS = textureSampleLevel(tilePool, tileSampler, vec2f(sel.tileUv.x, vS), layer, 0.).y;
-    let nW = textureSampleLevel(tilePool, tileSampler, vec2f(uW, sel.tileUv.y), layer, 0.).x;
-    let nE = textureSampleLevel(tilePool, tileSampler, vec2f(uE, sel.tileUv.y), layer, 0.).x;
-    curv = ((nE - nW) - (nS - nN)) * 2. * sel.curvWeight;
-  }
-  return NormalTileSample(base, curv);
 }
 
 fn evalPlanetTileSlot(
@@ -309,7 +239,7 @@ fn evalPlanetTileSlot(
   let fadeStart = select(1.4, .55, level == 0u);
   let fadeEnd = select(2.2, 1.15, level == 0u);
   if (tileMip >= fadeEnd) {
-    return TileSelection(false, 0u, 0u, vec2f(0.), vec2f(0.), vec2f(0.), 0., 0., 0., usedFallback);
+    return TileSelection(false, 0u, 0u, vec2f(0.), vec2f(0.), vec2f(0.), 0., 0., usedFallback);
   }
   let spanShift = 4u - min(level, 4u);
   let tileOrigin = vec2f(vec2u(cell) >> vec2u(spanShift));
@@ -317,13 +247,12 @@ fn evalPlanetTileSlot(
   let tileUv = localUv * innerScale + (VIRTUAL_TILE_GUTTER / VIRTUAL_TILE_SIZE);
   let weight = 1. - smoothstep(fadeStart, fadeEnd, tileMip);
   let mag = 1. - smoothstep(.18, .35, rawTexelStep);
-  let curvWeight = 1. - smoothstep(.35, 1.15, tileMip);
-  return TileSelection(true, slot, level, tileUv, dx, dy, weight, mag, curvWeight, usedFallback);
+  return TileSelection(true, slot, level, tileUv, dx, dy, weight, mag, usedFallback);
 }
 
 fn selectPlanetTile(entry: vec4u, cell: vec2i, tileCoord: vec2f, uvDx: vec2f, uvDy: vec2f, cosLat: f32) -> TileSelection {
   if (entry.r >= 255u) {
-    return TileSelection(false, 0u, 0u, vec2f(0.), vec2f(0.), vec2f(0.), 0., 0., 0., false);
+    return TileSelection(false, 0u, 0u, vec2f(0.), vec2f(0.), vec2f(0.), 0., 0., false);
   }
   let innerScale = VIRTUAL_TILE_INNER / VIRTUAL_TILE_SIZE;
   let baseGrid = vec2f(PLANET_TILE_BASE_COLS, PLANET_TILE_BASE_ROWS);
@@ -352,7 +281,6 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
   var tileWeight = 0.;
   var tileNormal = p;
   var tileNormalWeight = 0.;
-  var tileCurvature = 0.;
   if (u.tilesReady > .001) {
     let tileCoord = vec2f(fract(uv.x), clamp(uv.y, 0., .999999));
     let cosLat = max(abs(cos((.5 - uv.y) * PLANET_PI)), .01);
@@ -406,23 +334,25 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
       let polarSafe = smoothstep(.04, .14, length(p.xz)) * demBandFade;
       if (polarSafe > .001) {
         let nFade = planetSlotFade(96u + normSel.slot);
-        let nTap = samplePlanetNormal(normSel, true);
-        var tn = normalize(vec3f(nTap.rgb.x * 2. - 1., nTap.rgb.y * 2. - 1., max(.05, nTap.rgb.z)));
+        let nSample = textureSampleGrad(
+          tilePool, tileSampler, normSel.tileUv, i32(normSel.slot + PLANET_TILE_PAIRS), normSel.dx, normSel.dy
+        ).rgb;
+        var tn = normalize(vec3f(nSample.x * 2. - 1., nSample.y * 2. - 1., max(.05, nSample.z)));
         var nw = normSel.weight;
-        var nCurv = nTap.curvature;
         if (nFade < .999) {
           if (!normSel.usedFallback && normEntry.b < 255u) {
             let pnSel = evalPlanetTileSlot(normEntry.b, normEntry.a, albCell, tileCoord, s.uvDx, s.uvDy, cosLat, true);
             if (pnSel.valid) {
               let pnFade = planetSlotFade(96u + normEntry.b);
-              let pnTap = samplePlanetNormal(pnSel, false);
-              let ptn = normalize(vec3f(pnTap.rgb.x * 2. - 1., pnTap.rgb.y * 2. - 1., max(.05, pnTap.rgb.z)));
+              let pnSample = textureSampleGrad(
+                tilePool, tileSampler, pnSel.tileUv, i32(pnSel.slot + PLANET_TILE_PAIRS), pnSel.dx, pnSel.dy
+              ).rgb;
+              let ptn = normalize(vec3f(pnSample.x * 2. - 1., pnSample.y * 2. - 1., max(.05, pnSample.z)));
               let pnw = pnSel.weight * pnFade;
               let cnw = normSel.weight;
               let nwSum = pnw * (1. - nFade) + cnw * nFade;
               let nMixT = select(1., (cnw * nFade) / max(1e-5, nwSum), nwSum > 1e-4);
               tn = normalize(mix(ptn, tn, nMixT));
-              nCurv = mix(pnTap.curvature, nCurv, nMixT);
               nw = mix(pnw, cnw, nFade);
             } else {
               nw *= nFade;
@@ -435,7 +365,6 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
         let north = cross(p, east);
         tileNormal = normalize(east * tn.x + north * tn.y + p * tn.z);
         tileNormalWeight = nw * polarSafe * u.tilesReady;
-        tileCurvature = nCurv * tileNormalWeight;
       }
     }
   }
@@ -507,19 +436,16 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
   let fillSide = normalize(cross(viewDir, vec3f(0., 1., 0.)) + vec3f(1e-4, 0., 0.));
   let fillDir = normalize(p + .45 * viewDir + .22 * fillSide + .18 * vec3f(0., 1., 0.));
   let fill = max(0., dot(hillNormal, fillDir));
-  // Subtle DEM-derived cavity AO & rim contrast (negative curvature = concave crater bowl, positive = rim crest).
-  let cavityAo = 1. + clamp(tileCurvature * .20, -.22, .10);
-  let rimMicro = 1. + clamp(tileCurvature * .11, -.12, .14);
   let ambientLinear = select(
     mix(.022, .12, inspect) + mix(.012, .065, inspect) * fill,
     mix(.026, .13, inspect) + mix(.014, .070, inspect) * fill,
     isMars,
-  ) * cavityAo;
+  );
   let sunLinear = select(
     mix(1.05, .94, inspect),
     mix(.98, .88, inspect),
     isMars,
-  ) * daylight * diffuse * rimMicro;
+  ) * daylight * diffuse;
   let ambientTint = select(vec3f(.86, .93, 1.06), vec3f(1., .95, .91), isMars);
   let contours = terrainContours(
     s.height,
