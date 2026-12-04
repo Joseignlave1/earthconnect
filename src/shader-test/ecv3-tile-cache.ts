@@ -1,10 +1,8 @@
 import {
   Av1Height10Decoder,
-  decodeEcv3Bitmap,
   ECV3_FLAG_DUAL_OBU,
   ecv3DualAlphaTemplateId,
   Ecv3ChunkCache,
-  isEcv3RieszTile,
   loadEcv3PackIndex,
   unpackEcv3HeightBounds,
   type Ecv3Pack,
@@ -19,9 +17,9 @@ import {
   buildEcv3RieszUploadOpts,
   closeDecodedTile,
   createEcv3BodyStates,
-  decodeEcv3AlbedoTile,
-  decodeEcv3RieszTile,
+  decodeEcv3QueuedTile,
   expandEcv3RieszAncestors,
+  isEcv3RieszParentMissing,
   isWaitingOnEcv3RieszParent,
   makeEcv3FallbackDecoder,
   type DecodedTile,
@@ -376,7 +374,13 @@ export abstract class Ecv3TileCacheBase<B extends string> {
         this.pendingQueue.splice(i, 1)
         continue
       }
-      const isRamHit = this.chunkCache.hasSlice(`${job.body}:${entry.packId}`, entry.offset, entry.length)
+      const packKey = `${job.body}:${entry.packId}`
+      if (isEcv3RieszParentMissing(state, job, entry)) {
+        this.chunkCache.prefetchSlice(pack.handle, packKey, entry.offset, entry.length, job.priority + 5)
+        i++
+        continue
+      }
+      const isRamHit = this.chunkCache.hasSlice(packKey, entry.offset, entry.length)
       if (isRamHit && this.activeDecodes + this.pendingDecodes.length >= MAX_CONCURRENT_ECV3_DECODES) {
         i++
         continue
@@ -466,7 +470,8 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     }
   }
 
-  private async runDecode({ job, entry, tpl, alphaTpl, obuBytes, ramHit, netMs }: QueuedDecode<B>) {
+  private async runDecode(item: QueuedDecode<B>) {
+    const { job, entry, ramHit, netMs } = item
     const { signal } = this.controller
     const state = this.bodies[job.body]
     let tile: DecodedTile | null = null
@@ -478,16 +483,11 @@ export abstract class Ecv3TileCacheBase<B extends string> {
         recordEcv3TileResult({ outcome: 'aborted', ramHit, netMs, decodeMs: 0 })
         return
       }
-      const request = { signal, priority: job.priority, isStale }
-      const videoDec = this.useVideoAlbedo ? this.albedoDecoder : null
-      if (job.kind === 0) {
-        tile = await decodeEcv3AlbedoTile(tpl, alphaTpl, obuBytes, videoDec, request)
-      } else if (isEcv3RieszTile(entry)) {
-        tile = await decodeEcv3RieszTile(tpl, obuBytes, videoDec, request)
-      } else {
-        const dec = await this.height10Decoder.decode(obuBytes, signal, job.priority, isStale)
-        tile = isStale() ? null : { kind: 'height', image: dec ?? (await decodeEcv3Bitmap(tpl, obuBytes)) }
-      }
+      tile = await decodeEcv3QueuedTile(item, this.useVideoAlbedo ? this.albedoDecoder : null, this.height10Decoder, {
+        signal,
+        priority: job.priority,
+        isStale,
+      })
       const decodeMs = performance.now() - decodeStartMs
       if (!tile || isStale()) {
         recordEcv3TileResult({ outcome: isStale() ? 'aborted' : 'err', ramHit, netMs, decodeMs })

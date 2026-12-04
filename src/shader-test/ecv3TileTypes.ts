@@ -3,10 +3,13 @@ import {
   decodeEcv3Bitmap,
   decodeEcv3DualAlbedo,
   decodeEcv3DualBitmaps,
+  decodeEcv3Key,
   ecv3TileKey,
   isEcv3GrayscaleAlbedo,
   isEcv3RieszResidual,
+  isEcv3RieszTile,
   unpackEcv3RieszParams,
+  type Av1Height10Decoder,
   type DecodedHeight10,
   type Ecv3Pack,
   type Ecv3Template,
@@ -52,51 +55,83 @@ export async function decodeEcv3RieszTile(
     : { kind: 'riesz', image: decoded.bitmap }
 }
 
-/** Ensure every Riesz residual tile in `queue` has its missing ancestors demanded with higher priority. */
-export function expandEcv3RieszAncestors<B extends string>(
-  bodies: Record<B, Ecv3BodyState>,
-  normalSlots: readonly (Ecv3TileSlot<B> | null)[],
-  frameCounter: number,
-  demand: Set<string>,
-  queue: Ecv3TileJob<B>[],
-) {
-  if (queue.length === 0) return
-  const queuedByKey = new Map<string, Ecv3TileJob<B>>()
-  for (const job of queue) queuedByKey.set(`${job.body}:${job.key}`, job)
-  const initialLen = queue.length
-  let added = false
-  for (let i = 0; i < initialLen; i++) {
-    const child = queue[i]
-    if (child.kind !== 1 || child.level <= 0) continue
-    const state = bodies[child.body]
-    let entry = state.index.get(child.key)
-    let curLevel = child.level
-    let curTx = child.tx
-    let curTy = child.ty
-    let depth = 0
-    while (entry && isEcv3RieszResidual(entry) && curLevel > 0) {
-      curLevel--
-      curTx >>= 1
-      curTy >>= 1
-      depth++
-      const pKey = ecv3TileKey(1, curLevel, curTx, curTy)
-      const pEntry = state.index.get(pKey)
-      if (!pEntry) break
-      const demandId = `${child.body}:${pKey}`
-      demand.add(demandId)
-      const residentSlot = state.residentNormal.get(pKey)
-      if (residentSlot !== undefined) {
-        const slot = normalSlots[residentSlot]
-        if (slot) slot.lastUsed = frameCounter
-        break
-      }
-      const targetPriority = child.priority - 0.01 * depth
-      const existing = queuedByKey.get(demandId)
-      if (existing) {
-        if (targetPriority < existing.priority) existing.priority = targetPriority
-      } else {
+export async function decodeEcv3QueuedTile(
+  item: {
+    job: { kind: 0 | 1; priority: number }
+    entry: Ecv3TileEntry
+    tpl: Ecv3Template
+    alphaTpl?: Ecv3Template
+    obuBytes: Uint8Array
+  },
+  videoDec: Av1OpaqueAlbedoDecoder | null,
+  height10Decoder: Av1Height10Decoder,
+  request: Ecv3DecodeRequest,
+): Promise<DecodedTile | null> {
+  if (item.job.kind === 0) {
+    return decodeEcv3AlbedoTile(item.tpl, item.alphaTpl, item.obuBytes, videoDec, request)
+  }
+  if (isEcv3RieszTile(item.entry)) {
+    return decodeEcv3RieszTile(item.tpl, item.obuBytes, videoDec, request)
+  }
+  const dec = await height10Decoder.decode(item.obuBytes, request.signal, item.job.priority, request.isStale)
+  return request.isStale() ? null : { kind: 'height', image: dec ?? (await decodeEcv3Bitmap(item.tpl, item.obuBytes)) }
+}
+
+/** True when a Riesz residual normal tile's direct parent exists in the index but is not yet resident. */
+export function isEcv3RieszParentMissing(
+  state: Ecv3BodyState,
+  job: { kind: 0 | 1; level: number; tx: number; ty: number },
+  entry: Ecv3TileEntry,
+): boolean {
+  if (job.kind !== 1 || job.level <= 0 || !isEcv3RieszResidual(entry)) return false
+  const pKey = ecv3TileKey(1, job.level - 1, job.tx >> 1, job.ty >> 1)
+  return state.index.has(pKey) && !state.residentNormal.has(pKey)
+}
+
+function enqueueMissingRieszAncestors<B extends string>(
+  ctx: {
+    body: B
+    state: Ecv3BodyState
+    normalSlots: readonly (Ecv3TileSlot<B> | null)[]
+    frameCounter: number
+    demand: Set<string>
+    queue: Ecv3TileJob<B>[]
+    queuedByKey: Map<string, Ecv3TileJob<B>>
+  },
+  key: number,
+  childPriority: number,
+): boolean {
+  const { body, state, normalSlots, frameCounter, demand, queue, queuedByKey } = ctx
+  const { kind, level, tx, ty } = decodeEcv3Key(key)
+  if (kind !== 1 || level <= 0) return false
+  let entry = state.index.get(key)
+  let curLevel = level
+  let curTx = tx
+  let curTy = ty
+  let depth = 0
+  let reordered = false
+  while (entry && isEcv3RieszResidual(entry) && curLevel > 0) {
+    curLevel--
+    curTx >>= 1
+    curTy >>= 1
+    depth++
+    const pKey = ecv3TileKey(1, curLevel, curTx, curTy)
+    const pEntry = state.index.get(pKey)
+    if (!pEntry) break
+    const pDemandId = `${body}:${pKey}`
+    demand.add(pDemandId)
+    const residentSlot = state.residentNormal.get(pKey)
+    if (residentSlot !== undefined) {
+      const slot = normalSlots[residentSlot]
+      if (slot) slot.lastUsed = frameCounter
+      break
+    }
+    if (!state.inFlight.has(pKey)) {
+      const targetPriority = childPriority - 0.01 * depth
+      const existing = queuedByKey.get(pDemandId)
+      if (!existing) {
         const ancestorJob: Ecv3TileJob<B> = {
-          body: child.body,
+          body,
           kind: 1,
           key: pKey,
           level: curLevel,
@@ -105,23 +140,55 @@ export function expandEcv3RieszAncestors<B extends string>(
           priority: targetPriority,
         }
         queue.push(ancestorJob)
-        queuedByKey.set(demandId, ancestorJob)
-        added = true
+        queuedByKey.set(pDemandId, ancestorJob)
+        reordered = true
+      } else if (targetPriority < existing.priority) {
+        existing.priority = targetPriority
+        reordered = true
       }
-      entry = pEntry
     }
+    entry = pEntry
   }
-  if (added) queue.sort((a, b) => a.priority - b.priority)
+  return reordered
+}
+
+/**
+ * Ensure every active (queued or in-flight) Riesz residual normal tile in `demand` keeps its
+ * missing ancestors demanded, LRU-protected when resident, and queued with higher priority.
+ */
+export function expandEcv3RieszAncestors<B extends string>(
+  bodies: Record<B, Ecv3BodyState>,
+  normalSlots: readonly (Ecv3TileSlot<B> | null)[],
+  frameCounter: number,
+  demand: Set<string>,
+  queue: Ecv3TileJob<B>[],
+) {
+  if (demand.size === 0) return
+  const queuedByKey = new Map<string, Ecv3TileJob<B>>()
+  for (const job of queue) queuedByKey.set(`${job.body}:${job.key}`, job)
+  let reordered = false
+  for (const demandId of Array.from(demand)) {
+    const sep = demandId.lastIndexOf(':')
+    if (sep <= 0) continue
+    const body = demandId.slice(0, sep) as B
+    const state = bodies[body]
+    if (!state) continue
+    const key = Number(demandId.slice(sep + 1))
+    if (state.residentNormal.has(key)) continue
+    const queuedChild = queuedByKey.get(demandId)
+    if (!queuedChild && !state.inFlight.has(key)) continue
+    const ctx = { body, state, normalSlots, frameCounter, demand, queue, queuedByKey }
+    if (enqueueMissingRieszAncestors(ctx, key, queuedChild ? queuedChild.priority : 0)) reordered = true
+  }
+  if (reordered) queue.sort((a, b) => a.priority - b.priority)
 }
 
 export function isWaitingOnEcv3RieszParent<B extends string>(
   bodies: Record<B, Ecv3BodyState>,
   item: { job: Ecv3TileJob<B>; entry: Ecv3TileEntry; tile: DecodedTile },
 ): boolean {
-  if (item.tile.kind !== 'riesz' || !isEcv3RieszResidual(item.entry) || item.job.level <= 0) return false
-  const state = bodies[item.job.body]
-  const pKey = ecv3TileKey(1, item.job.level - 1, item.job.tx >> 1, item.job.ty >> 1)
-  return state.index.has(pKey) && !state.residentNormal.has(pKey)
+  if (item.tile.kind !== 'riesz') return false
+  return isEcv3RieszParentMissing(bodies[item.job.body], item.job, item.entry)
 }
 
 export function createEcv3BodyStates<B extends string>(

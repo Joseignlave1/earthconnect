@@ -10,7 +10,13 @@ import {
   isEcv3RieszTile,
   unpackEcv3RieszParams,
 } from '../src/shader-test/ecv3.ts'
-import type { Ecv3BodyState, Ecv3TileSlot } from '../src/shader-test/ecv3TileTypes.ts'
+import {
+  expandEcv3RieszAncestors,
+  isEcv3RieszParentMissing,
+  type Ecv3BodyState,
+  type Ecv3TileJob,
+  type Ecv3TileSlot,
+} from '../src/shader-test/ecv3TileTypes.ts'
 import { GpuWorkScheduler } from '../src/shader-test/gpuWorkScheduler.ts'
 
 const rawShaders = registerHooks({
@@ -364,4 +370,74 @@ test('Ecv3TileGpuPool.uploadRieszNormalSlot dispatches 5 FFT stages, caches non-
   assert.equal(uniforms[2][11], -1)
 
   pool.destroy(bodies)
+})
+
+test('expandEcv3RieszAncestors keeps L1..L3 ancestors demanded even when L4 child is already inFlight', () => {
+  const mkEntry = (flags: number) => ({
+    packId: 0,
+    offset: 0,
+    length: 128,
+    tplId: 20,
+    grainAmp: 0,
+    quality: 30,
+    flags,
+    aux: 0,
+  })
+  const l0 = ecv3TileKey(1, 0, 13, 7)
+  const l1 = ecv3TileKey(1, 1, 26, 14)
+  const l2 = ecv3TileKey(1, 2, 53, 28)
+  const l3 = ecv3TileKey(1, 3, 106, 57)
+  const l4 = ecv3TileKey(1, 4, 212, 114)
+
+  const state = {
+    packs: [null],
+    loadingPacks: new Set<number>(),
+    failedPacks: new Set<number>(),
+    index: new Map([
+      [l0, mkEntry(ECV3_FLAG_RIESZ8)],
+      [l1, mkEntry(ECV3_FLAG_RIESZ8 | ECV3_FLAG_RIESZ_RESIDUAL)],
+      [l2, mkEntry(ECV3_FLAG_RIESZ8 | ECV3_FLAG_RIESZ_RESIDUAL)],
+      [l3, mkEntry(ECV3_FLAG_RIESZ8 | ECV3_FLAG_RIESZ_RESIDUAL)],
+      [l4, mkEntry(ECV3_FLAG_RIESZ8 | ECV3_FLAG_RIESZ_RESIDUAL)],
+    ]),
+    residentAlbedo: new Map<number, number>(),
+    residentNormal: new Map<number, number>([[l0, 0]]),
+    inFlight: new Set<number>([l4]),
+  } as unknown as Ecv3BodyState
+
+  const normalSlots: (Ecv3TileSlot<'moon'> | null)[] = [
+    { body: 'moon', kind: 1, key: l0, level: 0, tx: 13, ty: 7, lastUsed: 1, readyAt: 0 },
+  ]
+  const bodies = { moon: state }
+
+  // Subsequent frame: L4 is inFlight (so admitViewTiles puts it in demand, NOT in queue).
+  const demand = new Set<string>([`moon:${l0}`, `moon:${l4}`])
+  const queue: Ecv3TileJob<'moon'>[] = []
+  expandEcv3RieszAncestors(bodies, normalSlots, 42, demand, queue)
+
+  // All missing ancestors (L1, L2, L3) must remain in demand AND be queued in top-down priority order!
+  assert.equal(demand.has(`moon:${l1}`), true)
+  assert.equal(demand.has(`moon:${l2}`), true)
+  assert.equal(demand.has(`moon:${l3}`), true)
+  assert.deepEqual(
+    queue.map(j => j.level),
+    [1, 2, 3],
+  )
+  // Resident L0 parent must be touched to protect it from LRU eviction.
+  assert.equal(normalSlots[0]?.lastUsed, 42)
+
+  // Parent-missing gate blocks L2/L3/L4 while allowing L1 (whose parent L0 is resident).
+  assert.equal(isEcv3RieszParentMissing(state, { kind: 1, level: 0, tx: 13, ty: 7 }, state.index.get(l0)!), false)
+  assert.equal(isEcv3RieszParentMissing(state, { kind: 1, level: 1, tx: 26, ty: 14 }, state.index.get(l1)!), false)
+  assert.equal(isEcv3RieszParentMissing(state, { kind: 1, level: 2, tx: 53, ty: 28 }, state.index.get(l2)!), true)
+  assert.equal(isEcv3RieszParentMissing(state, { kind: 1, level: 4, tx: 212, ty: 114 }, state.index.get(l4)!), true)
+
+  // Once L4 becomes resident, its ancestors are no longer pulled back into demand/queue.
+  state.inFlight.delete(l4)
+  state.residentNormal.set(l4, 1)
+  const demandDone = new Set<string>([`moon:${l0}`, `moon:${l4}`])
+  const queueDone: Ecv3TileJob<'moon'>[] = []
+  expandEcv3RieszAncestors(bodies, normalSlots, 43, demandDone, queueDone)
+  assert.equal(demandDone.has(`moon:${l1}`), false)
+  assert.equal(queueDone.length, 0)
 })
