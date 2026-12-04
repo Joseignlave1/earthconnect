@@ -13,7 +13,9 @@ import type { PackHandle } from './virtual-tiles.ts'
 export { Av1Height10Decoder, HeightToNormalEncoder, warmHeightPipelines, type DecodedHeight10 } from './ecv3Decoders.ts'
 export {
   ECV3_FLAG_RIESZ8,
+  ECV3_FLAG_RIESZ_DCT,
   ECV3_FLAG_RIESZ_RESIDUAL,
+  isEcv3RieszDct,
   isEcv3RieszResidual,
   isEcv3RieszTile,
   RieszToNormalEncoder,

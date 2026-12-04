@@ -4,8 +4,10 @@ import { registerHooks } from 'node:module'
 import test, { type TestContext } from 'node:test'
 import {
   ECV3_FLAG_RIESZ8,
+  ECV3_FLAG_RIESZ_DCT,
   ECV3_FLAG_RIESZ_RESIDUAL,
   ecv3TileKey,
+  isEcv3RieszDct,
   isEcv3RieszResidual,
   isEcv3RieszTile,
   unpackEcv3RieszParams,
@@ -138,6 +140,8 @@ test('ECV3 Riesz flags and float16 aux params roundtrip accurately', () => {
   assert.equal(isEcv3RieszTile({ flags: ECV3_FLAG_RIESZ8 }), true)
   assert.equal(isEcv3RieszResidual({ flags: ECV3_FLAG_RIESZ8 }), false)
   assert.equal(isEcv3RieszResidual({ flags: ECV3_FLAG_RIESZ8 | ECV3_FLAG_RIESZ_RESIDUAL }), true)
+  assert.equal(isEcv3RieszDct({ flags: ECV3_FLAG_RIESZ8 }), false)
+  assert.equal(isEcv3RieszDct({ flags: ECV3_FLAG_RIESZ8 | ECV3_FLAG_RIESZ_DCT }), true)
 })
 
 test('WGSL radix-2 512-point FFT + analytic Riesz multipliers invert a synthetic 2D elevation field exactly', () => {

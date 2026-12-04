@@ -390,6 +390,7 @@ export class Ecv3TileGpuPool<B extends string> {
         srcWidth: staged.srcWidth,
         srcHeight: staged.srcHeight,
         hasParent: opts.hasParent,
+        isDct: opts.isDct,
         parentGradLayer,
         parentNormalLayer,
         writeGradLayer,

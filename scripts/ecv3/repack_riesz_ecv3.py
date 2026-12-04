@@ -83,6 +83,14 @@ except ImportError:
 
 ECV3_FLAG_RIESZ8 = 2
 ECV3_FLAG_RIESZ_RESIDUAL = 4
+ECV3_FLAG_RIESZ_DCT = 8
+
+# Match client GPU relief constants (earth-tiles.ts:24, planetTerrainMesh.ts:10-11).
+BODY_RIESZ_RELIEF = {
+    "earth": 2.6,
+    "moon": 2.2,
+    "mars": 3.0,
+}
 
 # Dedicated template IDs preserving `(tpl_id & 3) == 0` (GRAY8) without colliding
 # with visual GRAY8 templates (0, 4, 8).
@@ -103,6 +111,19 @@ _DY_IM512 = _DX_IM512
 _SX_R = _SX512[: TILE_SIZE // 2 + 1]
 _DX_IM_R = _DX_IM512[: TILE_SIZE // 2 + 1]
 
+# Precomputed 512-point Makhoul DCT-II / DST-II tables (exact mirror-symmetric Riesz, zero wraparound seams).
+_K512 = np.arange(TILE_SIZE, dtype=np.float64)
+_TW_DCT_FWD = np.exp(-1j * math.pi * _K512 / (2 * TILE_SIZE))
+_TW_DCT_INV = np.exp(1j * math.pi * _K512 / (2 * TILE_SIZE))
+_DCT_C_FWD = np.full(TILE_SIZE, math.sqrt(2.0 / TILE_SIZE), dtype=np.float64)
+_DCT_C_FWD[0] = math.sqrt(1.0 / TILE_SIZE)
+_DCT_C_INV = np.full(TILE_SIZE, math.sqrt(TILE_SIZE / 2.0), dtype=np.float64)
+_DCT_C_INV[0] = math.sqrt(float(TILE_SIZE))
+_ALT512 = np.where((np.arange(TILE_SIZE) & 1) == 0, 1.0, -1.0)
+_W_DCT = (math.pi / TILE_SIZE) * _K512
+_SX_DCT = (6.0 + 8.0 * np.cos(_W_DCT) + 2.0 * np.cos(2.0 * _W_DCT)) * 0.0625
+_DX_DCT = (2.0 * np.sin(_W_DCT) + np.sin(2.0 * _W_DCT)) * 0.25
+
 
 def riesz_multipliers_rfft(aspect_x: float, aspect_y: float) -> tuple[np.ndarray, np.ndarray]:
     """Return purely-imaginary unit-norm Riesz multipliers (mx_im, my_im) on rfft2 grid (512, 257)."""
@@ -113,6 +134,66 @@ def riesz_multipliers_rfft(aspect_x: float, aspect_y: float) -> tuple[np.ndarray
     mx_im = np.where(g > 1e-6, hx_im / safe_g, 0.0)
     my_im = np.where(g > 1e-6, hy_im / safe_g, 0.0)
     return mx_im, my_im
+
+
+def dct2_1d(x: np.ndarray, axis: int = -1) -> np.ndarray:
+    x = np.moveaxis(x, axis, -1)
+    y = np.empty_like(x)
+    y[..., : TILE_SIZE // 2] = x[..., 0::2]
+    y[..., TILE_SIZE // 2 :] = x[..., 1::2][..., ::-1]
+    c = np.real(np.fft.fft(y, axis=-1) * _TW_DCT_FWD) * _DCT_C_FWD
+    return np.moveaxis(c, -1, axis)
+
+
+def idct2_1d(c: np.ndarray, axis: int = -1) -> np.ndarray:
+    c = np.moveaxis(c, axis, -1)
+    cu = c * _DCT_C_INV
+    cu_rev = np.zeros_like(cu)
+    cu_rev[..., 1:] = cu[..., TILE_SIZE - 1 : 0 : -1]
+    z = (cu - 1j * cu_rev) * _TW_DCT_INV
+    z[..., 0] = cu[..., 0]
+    y = np.real(np.fft.ifft(z, axis=-1))
+    x = np.empty_like(y)
+    x[..., 0::2] = y[..., : TILE_SIZE // 2]
+    x[..., 1::2] = y[..., TILE_SIZE // 2 :][..., ::-1]
+    return np.moveaxis(x, -1, axis)
+
+
+def dst2_1d(x: np.ndarray, axis: int = -1) -> np.ndarray:
+    x = np.moveaxis(x, axis, -1)
+    return np.moveaxis(dct2_1d(x * _ALT512, axis=-1)[..., ::-1], -1, axis)
+
+
+def idst2_1d(s: np.ndarray, axis: int = -1) -> np.ndarray:
+    s = np.moveaxis(s, axis, -1)
+    return np.moveaxis(idct2_1d(s[..., ::-1], axis=-1) * _ALT512, -1, axis)
+
+
+def dct_riesz_multipliers(aspect_x: float, aspect_y: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return real unit-norm symmetric DCT-II/DST-II Riesz multipliers (mx, my) on (512, 512)."""
+    hx = _SX_DCT[:, None] * _DX_DCT[None, :] * aspect_x
+    hy = -_DX_DCT[:, None] * _SX_DCT[None, :] * aspect_y
+    g = np.sqrt(hx * hx + hy * hy)
+    safe_g = np.where(g > 1e-6, g, 1.0)
+    return np.where(g > 1e-6, hx / safe_g, 0.0), np.where(g > 1e-6, hy / safe_g, 0.0)
+
+
+def dct_riesz_forward(gx: np.ndarray, gy: np.ndarray, mx: np.ndarray, my: np.ndarray) -> np.ndarray:
+    gx_s = dct2_1d(dst2_1d(gx, axis=1), axis=0)
+    gy_s = dst2_1d(dct2_1d(gy, axis=1), axis=0)
+    fu = np.zeros((TILE_SIZE, TILE_SIZE), dtype=np.float64)
+    fu[:, 1:] += mx[:, 1:] * gx_s[:, :-1]
+    fu[1:, :] += my[1:, :] * gy_s[:-1, :]
+    return idct2_1d(idct2_1d(fu, axis=1), axis=0)
+
+
+def dct_riesz_inverse(u: np.ndarray, mx: np.ndarray, my: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    fu = dct2_1d(dct2_1d(u, axis=1), axis=0)
+    gx_s = np.zeros((TILE_SIZE, TILE_SIZE), dtype=np.float64)
+    gy_s = np.zeros((TILE_SIZE, TILE_SIZE), dtype=np.float64)
+    gx_s[:, :-1] = mx[:, 1:] * fu[:, 1:]
+    gy_s[:-1, :] = my[1:, :] * fu[1:, :]
+    return idst2_1d(idct2_1d(gx_s, axis=0), axis=1), idct2_1d(idst2_1d(gy_s, axis=0), axis=1)
 
 
 def catmull_upsample_2d(src: np.ndarray, dst_w: int = TILE_SIZE, dst_h: int = TILE_SIZE) -> np.ndarray:
@@ -357,37 +438,37 @@ def pack_riesz_aux(scale: float, nz_power: float) -> int:
     return lo | (hi << 16)
 
 
-# Per-body tuned quality profiles (matched ~2.0° Moon/Mars, ~3.0-3.5° Earth with clean p99):
+# Per-body tuned DCT-II/DST-II Riesz quality profiles (seamless + crisp crater/ridge relief):
 BODY_RIESZ_CFG = {
     "earth": {
-        "q_parent": 28,
-        "q_leaf": 24,
-        "q_half": 30,
+        "q_parent": 38,
+        "q_leaf": 34,
+        "q_half": 38,
         "nz_power": 1.0,
-        "prune_mean": 1.1,
-        "prune_p99": 3.2,
-        "half_mean": 2.4,
-        "half_p99": 6.8,
+        "prune_mean": 0.9,
+        "prune_p99": 2.6,
+        "half_mean": 1.85,
+        "half_p99": 5.0,
     },
     "moon": {
-        "q_parent": 28,
-        "q_leaf": 24,
-        "q_half": 30,
+        "q_parent": 38,
+        "q_leaf": 34,
+        "q_half": 38,
         "nz_power": 1.0,
-        "prune_mean": 1.1,
-        "prune_p99": 3.2,
-        "half_mean": 2.25,
-        "half_p99": 6.0,
+        "prune_mean": 0.9,
+        "prune_p99": 2.6,
+        "half_mean": 1.8,
+        "half_p99": 4.8,
     },
     "mars": {
-        "q_parent": 28,
-        "q_leaf": 24,
-        "q_half": 30,
+        "q_parent": 38,
+        "q_leaf": 34,
+        "q_half": 38,
         "nz_power": 1.0,
-        "prune_mean": 1.1,
-        "prune_p99": 3.2,
-        "half_mean": 2.25,
-        "half_p99": 6.5,
+        "prune_mean": 0.9,
+        "prune_p99": 2.6,
+        "half_mean": 1.8,
+        "half_p99": 4.8,
     },
 }
 
@@ -403,6 +484,7 @@ def decode_v1_dem_tile(
 ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, float, float]:
     _, lvl, tx, ty = decode_ecv3_key(tkey)
     spec = BODY_SPECS[body]
+    relief = BODY_RIESZ_RELIEF[body]
     lo_m, span_m = struct.unpack("<ee", struct.pack("<I", aux))
     span_m = max(1.0, float(span_m))
     cols = bc << lvl
@@ -412,25 +494,23 @@ def decode_v1_dem_tile(
     dy_m = max(spec["radius_m"] * (math.pi / (rows * INNER)), 1.0)
     h01 = decode_height10_avif(reassemble_avif(tpl[0], tpl[1], tpl[2], obu))
     h_m = (float(lo_m) + h01 * span_m).astype(np.float32)
-    gx, gy = height_to_grad_512(h_m, dx_m, dy_m, spec["relief"])
-    gt_n = height_to_normal(h_m, dx_m, dy_m, spec["relief"]).astype(np.float32)
+    gx, gy = height_to_grad_512(h_m, dx_m, dy_m, relief)
+    gt_n = height_to_normal(h_m, dx_m, dy_m, relief).astype(np.float32)
     return tkey, gx, gy, gt_n, dx_m, dy_m
 
 
 def _reconstruct_riesz_f16(
     dec_u8: np.ndarray,
     scale: float,
-    mx_im: np.ndarray,
-    my_im: np.ndarray,
+    mx: np.ndarray,
+    my: np.ndarray,
     pgx: np.ndarray | None,
     pgy: np.ndarray | None,
     w_mod: np.ndarray | float,
 ) -> tuple[np.ndarray, np.ndarray]:
     up = catmull_upsample_2d(dec_u8.astype(np.float64) / 255.0, TILE_SIZE, TILE_SIZE)
     du = (np.clip(up, 0.0, 1.0) * 255.0 - 128.0) / scale
-    Fdu = np.fft.rfft2(du)
-    dgx = np.fft.irfft2((-Fdu.imag * mx_im) + 1j * (Fdu.real * mx_im), s=(TILE_SIZE, TILE_SIZE))
-    dgy = np.fft.irfft2((-Fdu.imag * my_im) + 1j * (Fdu.real * my_im), s=(TILE_SIZE, TILE_SIZE))
+    dgx, dgy = dct_riesz_inverse(du, mx, my)
     if pgx is not None and pgy is not None:
         gx = np.clip(pgx + dgx / w_mod, -64.0, 64.0)
         gy = np.clip(pgy + dgy / w_mod, -64.0, 64.0)
@@ -453,13 +533,13 @@ def encode_riesz_tile(
     w_lat: int,
     speed: int,
 ) -> tuple[int, dict | None, tuple[np.ndarray, np.ndarray] | None, tuple[float, float, float] | None]:
-    """Encode a single DEM tile into 8-bit mono Bounded Riesz AV1.
+    """Encode a single DEM tile into 8-bit mono symmetric DCT-II/DST-II Bounded Riesz AV1.
     Returns `(tkey, encoded_record_or_None_if_pruned, reconstructed_f16_grad_if_nonleaf, err_stats)`.
     """
     _, lvl, tx, ty = decode_ecv3_key(tkey)
     cfg = BODY_RIESZ_CFG[body]
     dxy = math.sqrt(dx_m * dy_m)
-    mx_im, my_im = riesz_multipliers_rfft(dxy / dx_m, dxy / dy_m)
+    mx, my = dct_riesz_multipliers(dxy / dx_m, dxy / dy_m)
 
     has_parent = parent_grad is not None
     if has_parent:
@@ -483,24 +563,19 @@ def encode_riesz_tile(
         rgx = gx_gt.astype(np.float64)
         rgy = gy_gt.astype(np.float64)
 
-    # Exact unit-norm Riesz projection onto 1 scalar channel:
-    # conj(i * m) = -i * m  =>  (-i * m) * (a + i*b) = (b*m - i*a*m)
-    Fgx = np.fft.rfft2(rgx)
-    Fgy = np.fft.rfft2(rgy)
-    Fu_re = Fgx.imag * mx_im + Fgy.imag * my_im
-    Fu_im = -(Fgx.real * mx_im + Fgy.real * my_im)
-    u = np.fft.irfft2(Fu_re + 1j * Fu_im, s=(TILE_SIZE, TILE_SIZE))
+    # Exact symmetric DCT-II/DST-II unit-norm Riesz projection (zero wraparound seams).
+    u = dct_riesz_forward(rgx, rgy, mx, my)
 
-    # Zero-clipping adaptive float16 scale (default 90.0 covers |u| <= 1.38)
-    max_abs = float(np.max(np.abs(u)))
-    raw_scale = 90.0 if max_abs <= 1.38 else max(16.0, min(90.0, 124.0 / max_abs))
+    # Percentile-clamped float16 scale so a handful of extreme pixels never crush the whole tile.
+    ref_abs = float(np.percentile(np.abs(u), 99.95))
+    raw_scale = 90.0 if ref_abs <= 1.35 else max(48.0, min(90.0, 122.0 / ref_abs))
     scale = float(np.float16(raw_scale))
     u8_full = np.clip(np.rint(128.0 + u * scale), 0, 255).astype(np.uint8)
-    flags = ECV3_FLAG_RIESZ8 | (ECV3_FLAG_RIESZ_RESIDUAL if has_parent else 0)
+    flags = ECV3_FLAG_RIESZ8 | ECV3_FLAG_RIESZ_DCT | (ECV3_FLAG_RIESZ_RESIDUAL if has_parent else 0)
     aux = pack_riesz_aux(scale, nz_pow)
 
     # Try error-gated half-res (min(w_lat, 256) x 256) on leaf residual tiles!
-    # Fast 0.2ms spatial RMSE gate skips the FFT + avifenc check on detailed tiles.
+    # Fast 0.2ms spatial RMSE gate skips the DCT + avifenc check on detailed tiles.
     if is_leaf and has_parent:
         hw = min(w_lat, 256)
         u8_half = np.asarray(Image.fromarray(u8_full, mode="L").resize((hw, 256), Image.Resampling.BOX))
@@ -509,14 +584,14 @@ def encode_riesz_tile(
         )
         u_rmse = float(np.sqrt(np.mean((u8_full.astype(np.float32) - u8_lin.astype(np.float32)) ** 2))) / scale
         if u_rmse <= 0.045:
-            rgx_pre, rgy_pre = _reconstruct_riesz_f16(u8_half, scale, mx_im, my_im, pgx, pgy, w_mod)
+            rgx_pre, rgy_pre = _reconstruct_riesz_f16(u8_half, scale, mx, my, pgx, pgy, w_mod)
             pre_err = normal_error_stats(gt_n, grad_to_inner_normal(rgx_pre, rgy_pre))
             if pre_err[0] <= cfg["half_mean"] and pre_err[2] <= cfg["half_p99"]:
                 tpl_h, obu_h, io_h, mo_h, dec_h = encode_riesz_mono_avif(
                     u8_half, cfg["q_half"], speed=speed, decode=True
                 )
                 assert dec_h is not None
-                rgx_h, rgy_h = _reconstruct_riesz_f16(dec_h, scale, mx_im, my_im, pgx, pgy, w_mod)
+                rgx_h, rgy_h = _reconstruct_riesz_f16(dec_h, scale, mx, my, pgx, pgy, w_mod)
                 err_h = normal_error_stats(gt_n, grad_to_inner_normal(rgx_h, rgy_h))
                 if err_h[0] <= cfg["half_mean"] and err_h[2] <= cfg["half_p99"]:
                     rec = {
@@ -552,7 +627,7 @@ def encode_riesz_tile(
     }
     if need_dec:
         assert dec_u8 is not None
-        rgx_f16, rgy_f16 = _reconstruct_riesz_f16(dec_u8, scale, mx_im, my_im, pgx, pgy, w_mod)
+        rgx_f16, rgy_f16 = _reconstruct_riesz_f16(dec_u8, scale, mx, my, pgx, pgy, w_mod)
         err_f = normal_error_stats(gt_n, grad_to_inner_normal(rgx_f16, rgy_f16))
         return tkey, rec, (rgx_f16, rgy_f16), err_f
     return tkey, rec, None, None

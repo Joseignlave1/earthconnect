@@ -96,7 +96,8 @@ export class PlanetTileCache extends Ecv3TileCacheBase<PlanetTileBody> {
   }
 
   protected packUrl(body: PlanetTileBody, packId: number): string {
-    return `${ECV3_CDN_BASE}/ecv3-v2/${body}/${body}-ecv3-p${String(packId).padStart(2, '0')}.ecv3?v=p2r`
+    const ver = body === 'moon' ? 'p2r2' : 'p2r'
+    return `${ECV3_CDN_BASE}/ecv3-v2/${body}/${body}-ecv3-p${String(packId).padStart(2, '0')}.ecv3?v=${ver}`
   }
 
   protected demParams(body: PlanetTileBody) {

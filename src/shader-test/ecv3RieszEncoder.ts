@@ -3,6 +3,7 @@ import { VIRTUAL_TILE_INNER, VIRTUAL_TILE_SIZE } from './virtual-tiles.ts'
 
 export const ECV3_FLAG_RIESZ8 = 2
 export const ECV3_FLAG_RIESZ_RESIDUAL = 4
+export const ECV3_FLAG_RIESZ_DCT = 8
 
 function decodeFloat16Local(bits: number): number {
   const sign = (bits & 0x8000) !== 0 ? -1 : 1
@@ -30,13 +31,23 @@ export function isEcv3RieszResidual(entry: { flags: number }): boolean {
   return (entry.flags & ECV3_FLAG_RIESZ_RESIDUAL) !== 0
 }
 
+export function isEcv3RieszDct(entry: { flags: number }): boolean {
+  return (entry.flags & ECV3_FLAG_RIESZ_DCT) !== 0
+}
+
 const RIESZ_FFT_SIZE = VIRTUAL_TILE_SIZE // 512
 const RIESZ_PIXELS = RIESZ_FFT_SIZE * RIESZ_FFT_SIZE // 262,144
 export const RIESZ_PARENT_GRAD_CAPACITY = 64 // 64 non-leaf parent layers * 1 MiB (packed f16x2) = 64 MiB
 
 const rieszFftCommonWgsl = /* wgsl */ `
 const N: u32 = 512u;
+const PI: f32 = 3.141592653589793;
 const TWO_PI: f32 = 6.283185307179586;
+const HALF_PI_OVER_N: f32 = 0.0030679615757712823; // pi / 1024
+const DCT_C0_FWD: f32 = 0.04419417382415922; // sqrt(1 / 512)
+const DCT_CK_FWD: f32 = 0.0625; // sqrt(2 / 512)
+const DCT_C0_INV: f32 = 22.627416997969522; // sqrt(512)
+const DCT_CK_INV: f32 = 16.0; // sqrt(512 / 2)
 
 struct RieszParams {
   scale: f32,
@@ -45,7 +56,8 @@ struct RieszParams {
   aspectY: f32,
   srcWidth: u32,
   srcHeight: u32,
-  hasParent: u32,
+  // bit 0: hasParent residual, bit 1: DCT-II/DST-II symmetric Riesz
+  modeFlags: u32,
   parentOx: u32,
   parentOy: u32,
   parentGradLayer: i32,
@@ -76,6 +88,24 @@ fn fft512(tid: u32, dir: f32) {
     smem[i1] = a - wb;
     workgroupBarrier();
   }
+}
+
+fn dctFwdVal(k: u32, y: vec2f) -> f32 {
+  let ang = HALF_PI_OVER_N * f32(k);
+  let sc = select(DCT_CK_FWD, DCT_C0_FWD, k == 0u);
+  return (y.x * cos(ang) + y.y * sin(ang)) * sc;
+}
+
+fn dctInvInput(k: u32, c: f32, cRev: f32) -> vec2f {
+  if (k == 0u) {
+    return vec2f(c * DCT_C0_INV, 0.0);
+  }
+  let ang = HALF_PI_OVER_N * f32(k);
+  let cs = cos(ang);
+  let sn = sin(ang);
+  let re = c * DCT_CK_INV;
+  let im = cRev * DCT_CK_INV;
+  return vec2f(re * cs + im * sn, re * sn - im * cs);
 }
 
 fn catmullWeights(t: f32) -> array<f32, 4> {
@@ -137,13 +167,24 @@ fn sampleU(x: i32, y: i32) -> f32 {
 fn main(@builtin(workgroup_id) wgId: vec3u, @builtin(local_invocation_index) tid: u32) {
   let y = wgId.x;
   let invScale = 1.0 / max(p.scale, 1e-4);
+  let base = y * N;
+  if ((p.modeFlags & 2u) != 0u) {
+    let uEven = (sampleU(i32(2u * tid), i32(y)) * 255.0 - 128.0) * invScale;
+    let uOdd = (sampleU(i32(2u * tid + 1u), i32(y)) * 255.0 - 128.0) * invScale;
+    smem[bitrev9(tid)] = vec2f(uEven, 0.0);
+    smem[bitrev9(511u - tid)] = vec2f(uOdd, 0.0);
+    workgroupBarrier();
+    fft512(tid, -1.0);
+    outA[base + tid] = vec2f(dctFwdVal(tid, smem[tid]), 0.0);
+    outA[base + tid + 256u] = vec2f(dctFwdVal(tid + 256u, smem[tid + 256u]), 0.0);
+    return;
+  }
   let u0 = (sampleU(i32(tid), i32(y)) * 255.0 - 128.0) * invScale;
   let u1 = (sampleU(i32(tid + 256u), i32(y)) * 255.0 - 128.0) * invScale;
   smem[bitrev9(tid)] = vec2f(u0, 0.0);
   smem[bitrev9(tid + 256u)] = vec2f(u1, 0.0);
   workgroupBarrier();
   fft512(tid, -1.0);
-  let base = y * N;
   outA[base + tid] = smem[tid];
   outA[base + tid + 256u] = smem[tid + 256u];
 }
@@ -178,9 +219,44 @@ fn applyRiesz(kx: u32, ky: u32, fu: vec2f) -> array<vec2f, 2> {
   return array<vec2f, 2>(vec2f(-fu.y * mx, fu.x * mx), vec2f(-fu.y * my, fu.x * my));
 }
 
+fn applyDctRiesz(kx: u32, ky: u32, fu: f32) -> vec2f {
+  let wx = (PI / 512.0) * f32(kx);
+  let wy = (PI / 512.0) * f32(ky);
+  let sx = (6.0 + 8.0 * cos(wx) + 2.0 * cos(2.0 * wx)) * 0.0625;
+  let sy = (6.0 + 8.0 * cos(wy) + 2.0 * cos(2.0 * wy)) * 0.0625;
+  let dx = (2.0 * sin(wx) + sin(2.0 * wx)) * 0.25;
+  let dy = (2.0 * sin(wy) + sin(2.0 * wy)) * 0.25;
+  let hx = sy * dx * p.aspectX;
+  let hy = -dy * sx * p.aspectY;
+  let g = sqrt(hx * hx + hy * hy);
+  if (g <= 1e-6) {
+    return vec2f(0.0);
+  }
+  let invG = fu / g;
+  return vec2f(hx * invG, hy * invG);
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wgId: vec3u, @builtin(local_invocation_index) tid: u32) {
   let x = wgId.x;
+  if ((p.modeFlags & 2u) != 0u) {
+    smem[bitrev9(tid)] = vec2f(inA[(2u * tid) * N + x].x, 0.0);
+    smem[bitrev9(511u - tid)] = vec2f(inA[(2u * tid + 1u) * N + x].x, 0.0);
+    workgroupBarrier();
+    fft512(tid, -1.0);
+    let fu0 = dctFwdVal(tid, smem[tid]);
+    let fu1 = dctFwdVal(tid + 256u, smem[tid + 256u]);
+    let r0 = applyDctRiesz(x, tid, fu0);
+    let r1 = applyDctRiesz(x, tid + 256u, fu1);
+    let dstColX = (x + 511u) & 511u;
+    let dstRowY0 = (tid + 511u) & 511u;
+    let dstRowY1 = tid + 255u;
+    outX[tid * N + dstColX] = vec2f(select(r0.x, 0.0, x == 0u), 0.0);
+    outX[(tid + 256u) * N + dstColX] = vec2f(select(r1.x, 0.0, x == 0u), 0.0);
+    outY[dstRowY0 * N + x] = vec2f(select(r0.y, 0.0, tid == 0u), 0.0);
+    outY[dstRowY1 * N + x] = vec2f(r1.y, 0.0);
+    return;
+  }
   smem[bitrev9(tid)] = inA[tid * N + x];
   smem[bitrev9(tid + 256u)] = inA[(tid + 256u) * N + x];
   workgroupBarrier();
@@ -197,18 +273,48 @@ fn main(@builtin(workgroup_id) wgId: vec3u, @builtin(local_invocation_index) tid
 const rieszColInvWgsl = /* wgsl */ `
 ${rieszFftCommonWgsl}
 
+struct ColInvMode {
+  // 0 = FFT inverse, 1 = IDCT-II, 2 = IDST-II
+  mode: u32,
+}
+
 @group(0) @binding(0) var<storage, read> inSpec: array<vec2f>;
 @group(0) @binding(1) var<storage, read_write> outCol: array<vec2f>;
+@group(0) @binding(2) var<uniform> cfg: ColInvMode;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wgId: vec3u, @builtin(local_invocation_index) tid: u32) {
   let x = wgId.x;
-  smem[bitrev9(tid)] = inSpec[tid * N + x];
-  smem[bitrev9(tid + 256u)] = inSpec[(tid + 256u) * N + x];
+  let k0 = tid;
+  let k1 = tid + 256u;
+  if (cfg.mode == 0u) {
+    smem[bitrev9(k0)] = inSpec[k0 * N + x];
+    smem[bitrev9(k1)] = inSpec[k1 * N + x];
+    workgroupBarrier();
+    fft512(tid, 1.0);
+    outCol[k0 * N + x] = smem[k0];
+    outCol[k1 * N + x] = smem[k1];
+    return;
+  }
+  let isSin = cfg.mode == 2u;
+  let i0 = select(k0, 511u - k0, isSin);
+  let i1 = select(k1, 511u - k1, isSin);
+  let r0 = select(512u - k0, k0 - 1u, isSin);
+  let r1 = select(512u - k1, k1 - 1u, isSin);
+  let c0 = inSpec[i0 * N + x].x;
+  let c0Rev = select(0.0, inSpec[r0 * N + x].x, k0 > 0u);
+  let c1 = inSpec[i1 * N + x].x;
+  let c1Rev = inSpec[r1 * N + x].x;
+  smem[bitrev9(k0)] = dctInvInput(k0, c0, c0Rev);
+  smem[bitrev9(k1)] = dctInvInput(k1, c1, c1Rev);
   workgroupBarrier();
   fft512(tid, 1.0);
-  outCol[tid * N + x] = smem[tid];
-  outCol[(tid + 256u) * N + x] = smem[tid + 256u];
+  let invN = 1.0 / 512.0;
+  let evenVal = smem[tid].x * invN;
+  let oddSign = select(1.0, -1.0, isSin);
+  let oddVal = smem[511u - tid].x * invN * oddSign;
+  outCol[(2u * tid) * N + x] = vec2f(evenVal, 0.0);
+  outCol[(2u * tid + 1u) * N + x] = vec2f(oddVal, 0.0);
 }
 `
 
@@ -258,7 +364,7 @@ fn sampleParentGrad(x: u32, y: u32) -> vec2f {
 
 fn finishPixel(x: u32, y: u32, dgx: f32, dgy: f32) {
   var g = vec2f(dgx, dgy);
-  if (p.hasParent != 0u) {
+  if ((p.modeFlags & 1u) != 0u) {
     let pg = sampleParentGrad(x, y);
     let nzP = inverseSqrt(pg.x * pg.x + pg.y * pg.y + 1.0);
     let wMod = select(1.0, pow(nzP, p.nzPower), p.nzPower > 0.0);
@@ -277,6 +383,37 @@ fn finishPixel(x: u32, y: u32, dgx: f32, dgy: f32) {
 fn main(@builtin(workgroup_id) wgId: vec3u, @builtin(local_invocation_index) tid: u32) {
   let y = wgId.x;
   let base = y * N;
+  if ((p.modeFlags & 2u) != 0u) {
+    let k0 = tid;
+    let k1 = tid + 256u;
+    let invN = 1.0 / 512.0;
+    // IDST-II along row for dgx (inAx holds Gx after col IDCT-II)
+    let x0 = inAx[base + (511u - k0)].x;
+    let x0Rev = select(0.0, inAx[base + (k0 - 1u)].x, k0 > 0u);
+    let x1 = inAx[base + (511u - k1)].x;
+    let x1Rev = inAx[base + (k1 - 1u)].x;
+    smem[bitrev9(k0)] = dctInvInput(k0, x0, x0Rev);
+    smem[bitrev9(k1)] = dctInvInput(k1, x1, x1Rev);
+    workgroupBarrier();
+    fft512(tid, 1.0);
+    let dgxEven = smem[tid].x * invN;
+    let dgxOdd = -smem[511u - tid].x * invN;
+    workgroupBarrier();
+    // IDCT-II along row for dgy (inBy holds Gy after col IDST-II)
+    let y0 = inBy[base + k0].x;
+    let y0Rev = select(0.0, inBy[base + (512u - k0)].x, k0 > 0u);
+    let y1 = inBy[base + k1].x;
+    let y1Rev = inBy[base + (512u - k1)].x;
+    smem[bitrev9(k0)] = dctInvInput(k0, y0, y0Rev);
+    smem[bitrev9(k1)] = dctInvInput(k1, y1, y1Rev);
+    workgroupBarrier();
+    fft512(tid, 1.0);
+    let dgyEven = smem[tid].x * invN;
+    let dgyOdd = smem[511u - tid].x * invN;
+    finishPixel(2u * tid, y, dgxEven, dgyEven);
+    finishPixel(2u * tid + 1u, y, dgxOdd, dgyOdd);
+    return;
+  }
   let invN2 = 1.0 / 262144.0;
 
   // Inverse row FFT for dgx
@@ -346,6 +483,7 @@ export type RieszNormalParams = {
   srcWidth: number
   srcHeight: number
   hasParent: boolean
+  isDct?: boolean
   parentGradLayer: number
   parentNormalLayer: number
   writeGradLayer: number
@@ -371,6 +509,7 @@ export class RieszToNormalEncoder {
   private readonly bufY: GPUBuffer
   readonly parentGradBuf: GPUBuffer
   private readonly paramBuffer: GPUBuffer
+  private readonly colInvModeBuf: GPUBuffer
   private readonly uniformStride: number
   private readonly paramData = new ArrayBuffer(48)
   private readonly paramF32 = new Float32Array(this.paramData)
@@ -405,6 +544,16 @@ export class RieszToNormalEncoder {
       size: this.uniformStride * this.capacity,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     })
+    this.colInvModeBuf = device.createBuffer({
+      label: 'ECV3 Riesz colInv modes',
+      size: this.uniformStride * 3,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    })
+    const modeWord = new Uint32Array(1)
+    for (let m = 0; m < 3; m++) {
+      modeWord[0] = m
+      device.queue.writeBuffer(this.colInvModeBuf, m * this.uniformStride, modeWord)
+    }
   }
 
   /** Stage decoded mono 8-bit Riesz source image into the batch's scratch layer. */
@@ -442,7 +591,7 @@ export class RieszToNormalEncoder {
     this.paramF32[3] = dxy / dyM
     this.paramU32[4] = params.srcWidth
     this.paramU32[5] = params.srcHeight
-    this.paramU32[6] = params.hasParent ? 1 : 0
+    this.paramU32[6] = (params.hasParent ? 1 : 0) | (params.isDct ? 2 : 0)
     this.paramU32[7] = params.tx & 1
     this.paramU32[8] = params.ty & 1
     this.paramI32[9] = params.parentGradLayer
@@ -483,11 +632,14 @@ export class RieszToNormalEncoder {
         { binding: 3, resource: uniformBinding },
       ],
     })
+    const modeXOffset = (params.isDct ? 1 : 0) * this.uniformStride
+    const modeYOffset = (params.isDct ? 2 : 0) * this.uniformStride
     const bgColInvX = this.device.createBindGroup({
       layout: pColInv.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.bufX } },
         { binding: 1, resource: { buffer: this.bufA } },
+        { binding: 2, resource: { buffer: this.colInvModeBuf, offset: modeXOffset, size: 4 } },
       ],
     })
     const bgColInvY = this.device.createBindGroup({
@@ -495,6 +647,7 @@ export class RieszToNormalEncoder {
       entries: [
         { binding: 0, resource: { buffer: this.bufY } },
         { binding: 1, resource: { buffer: this.bufB } },
+        { binding: 2, resource: { buffer: this.colInvModeBuf, offset: modeYOffset, size: 4 } },
       ],
     })
     const bgRowInv = this.device.createBindGroup({
@@ -538,5 +691,6 @@ export class RieszToNormalEncoder {
     this.bufY.destroy()
     this.parentGradBuf.destroy()
     this.paramBuffer.destroy()
+    this.colInvModeBuf.destroy()
   }
 }
