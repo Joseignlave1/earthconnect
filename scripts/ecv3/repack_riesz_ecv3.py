@@ -495,7 +495,7 @@ def decode_v1_dem_tile(
     h01 = decode_height10_avif(reassemble_avif(tpl[0], tpl[1], tpl[2], obu))
     h_m = (float(lo_m) + h01 * span_m).astype(np.float32)
     gx, gy = height_to_grad_512(h_m, dx_m, dy_m, relief)
-    gt_n = height_to_normal(h_m, dx_m, dy_m, relief).astype(np.float32)
+    gt_n = grad_to_inner_normal(gx, gy)
     return tkey, gx, gy, gt_n, dx_m, dy_m
 
 
@@ -648,46 +648,52 @@ def _fetch_cached_pack(key: str, cache_dir: Path | None) -> bytes:
     return data
 
 
-def _decode_v1_dem_map(
+def _collect_v1_dem_entries(
     body: str,
     pack_id: int,
     v1: dict,
-    workers: int,
-) -> tuple[dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float, float]], int]:
+) -> tuple[dict[int, tuple[bytes, tuple[bytes, int, int], int]], int]:
     if body == "moon" and (pack_id < 8 or pack_id >= 40):
         return {}, 0
-    dem_entries = [
-        (tkey, payload, v1["templates"][tid], aux)
-        for tkey, (payload, tid, _, _, _, aux) in v1["entries"].items()
-        if decode_ecv3_key(tkey)[0] == 1
-    ]
-    v1_dem_bytes = sum(len(x[1]) for x in dem_entries)
-    decoded: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = {}
-    if dem_entries:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [
-                ex.submit(decode_v1_dem_tile, body, v1["base_cols"], v1["base_rows"], tk, obu, tpl, aux)
-                for tk, obu, tpl, aux in dem_entries
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                tk, gx, gy, gtn, dx_m, dy_m = fut.result()
-                decoded[tk] = (gx, gy, gtn, dx_m, dy_m)
-    return decoded, v1_dem_bytes
+    dem_raw: dict[int, tuple[bytes, tuple[bytes, int, int], int]] = {}
+    v1_dem_bytes = 0
+    for tkey, (payload, tid, _, _, _, aux) in v1["entries"].items():
+        if decode_ecv3_key(tkey)[0] == 1:
+            dem_raw[tkey] = (payload, v1["templates"][tid], aux)
+            v1_dem_bytes += len(payload)
+    return dem_raw, v1_dem_bytes
 
 
-def _has_dem_child(decoded_dem: dict[int, tuple], lvl: int, tx: int, ty: int) -> bool:
+def _has_dem_child(dem_keys: dict[int, tuple], lvl: int, tx: int, ty: int) -> bool:
     nl = lvl + 1
     cx, cy = tx << 1, ty << 1
     for dy in (0, 1):
         for dx in (0, 1):
-            if ((1 << 24) | (nl << 20) | ((cy + dy) << 10) | (cx + dx)) in decoded_dem:
+            if ((1 << 24) | (nl << 20) | ((cy + dy) << 10) | (cx + dx)) in dem_keys:
                 return True
     return False
 
 
+def _decode_and_encode_riesz_tile(
+    body: str,
+    bc: int,
+    br: int,
+    tkey: int,
+    raw: tuple[bytes, tuple[bytes, int, int], int],
+    parent_grad: tuple[np.ndarray, np.ndarray] | None,
+    is_leaf: bool,
+    w_lat: int,
+    speed: int,
+) -> tuple[int, dict | None, tuple[np.ndarray, np.ndarray] | None, tuple[float, float, float] | None]:
+    obu, tpl, aux = raw
+    _, gx_gt, gy_gt, gt_n, dx_m, dy_m = decode_v1_dem_tile(body, bc, br, tkey, obu, tpl, aux)
+    return encode_riesz_tile(body, tkey, gx_gt, gy_gt, gt_n, dx_m, dy_m, parent_grad, is_leaf, w_lat, speed)
+
+
 def _encode_riesz_pyramid(
     body: str,
-    decoded_dem: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float, float]],
+    v1: dict,
+    dem_raw: dict[int, tuple[bytes, tuple[bytes, int, int], int]],
     w_lat: int,
     speed: int,
     workers: int,
@@ -695,33 +701,32 @@ def _encode_riesz_pyramid(
     out_tiles: list[tuple[int, bytes, int, int, int, int, int]],
 ) -> tuple[int, int, int]:
     by_level: dict[int, list[int]] = {}
-    for tk in decoded_dem:
+    for tk in dem_raw:
         by_level.setdefault(decode_ecv3_key(tk)[1], []).append(tk)
 
-    rec_parent_grads: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    bc, br = v1["base_cols"], v1["base_rows"]
+    prev_level_grads: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     riesz_dem_bytes = 0
     pruned_count = 0
     half_count = 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         for lvl in sorted(by_level):
+            cur_level_grads: dict[int, tuple[np.ndarray, np.ndarray]] = {}
             futs = []
             for tk in by_level[lvl]:
                 _, _, tx, ty = decode_ecv3_key(tk)
-                gx_gt, gy_gt, gt_n, dx_m, dy_m = decoded_dem[tk]
                 p_key = ((1 << 24) | ((lvl - 1) << 20) | ((ty >> 1) << 10) | (tx >> 1)) if lvl > 0 else -1
-                is_leaf = not _has_dem_child(decoded_dem, lvl, tx, ty)
+                is_leaf = not _has_dem_child(dem_raw, lvl, tx, ty)
                 futs.append(
                     ex.submit(
-                        encode_riesz_tile,
+                        _decode_and_encode_riesz_tile,
                         body,
+                        bc,
+                        br,
                         tk,
-                        gx_gt,
-                        gy_gt,
-                        gt_n,
-                        dx_m,
-                        dy_m,
-                        rec_parent_grads.get(p_key),
+                        dem_raw[tk],
+                        prev_level_grads.get(p_key),
                         is_leaf,
                         w_lat,
                         speed,
@@ -738,7 +743,9 @@ def _encode_riesz_pyramid(
                 out_tiles.append((tk, rec["obu"], rec["tpl_id"], 0, rec["q"], rec["flags"], rec["aux"]))
                 riesz_dem_bytes += len(rec["obu"])
                 if p_out is not None:
-                    rec_parent_grads[tk] = p_out
+                    cur_level_grads[tk] = p_out
+            # Free previous level's parent gradients as soon as this level finishes (~0.3 GB peak RAM!).
+            prev_level_grads = cur_level_grads
     return riesz_dem_bytes, pruned_count, half_count
 
 
@@ -772,10 +779,10 @@ def repack_pack_riesz(
             out_tiles.append((tkey, payload, tid, grain, qual, flags, aux))
             vis_bytes_tot += len(payload)
 
-    decoded_dem, v1_dem_bytes = _decode_v1_dem_map(body, pack_id, v1, workers)
+    dem_raw, v1_dem_bytes = _collect_v1_dem_entries(body, pack_id, v1)
     w_lat = target_width_for_lat(pack_lat_mid(body, pack_id))
     riesz_dem_bytes, pruned_count, half_count = _encode_riesz_pyramid(
-        body, decoded_dem, w_lat, speed, workers, templates, out_tiles
+        body, v1, dem_raw, w_lat, speed, workers, templates, out_tiles
     )
 
     out_path = out_dir / pack_key(dst_namespace, body, pack_id)
@@ -792,7 +799,7 @@ def repack_pack_riesz(
         "vis_mb": vis_bytes_tot / 1e6,
         "riesz_dem_mb": riesz_dem_bytes / 1e6,
         "out_total_mb": out_size / 1e6,
-        "dem_tiles": len(decoded_dem),
+        "dem_tiles": len(dem_raw),
         "pruned": pruned_count,
         "half_res": half_count,
         "seconds": time.perf_counter() - t0,
