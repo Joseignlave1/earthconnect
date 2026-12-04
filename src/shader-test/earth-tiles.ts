@@ -72,7 +72,7 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
   }
 
   protected packUrl(_body: 'earth', packId: number): string {
-    return `${ECV3_CDN_BASE}/ecv3-v2/earth/earth-ecv3-p${String(packId).padStart(3, '0')}.ecv3?v=e2h`
+    return `${ECV3_CDN_BASE}/ecv3-v2/earth/earth-ecv3-p${String(packId).padStart(3, '0')}.ecv3?v=e2r`
   }
 
   protected demParams() {
