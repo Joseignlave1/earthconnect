@@ -18,6 +18,7 @@ import { SolarScene } from './solarScene.ts'
 import { coordinatesValid, pointKey } from './planetaryPointCache.ts'
 import { createEarthWorkspaceResources, type EarthWorkspaceResources } from './earthWorkspaceResources.ts'
 import type { PlanetaryCall } from './planetaryShaderAnalysis.ts'
+import { usedVariableComparisons, type ResultComparabilityNotice } from './resultComparability.ts'
 import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 
 export type Reference = { body: BodyId; latitude: number; longitude: number }
@@ -39,7 +40,12 @@ export type RunSettlement =
     }
   | { source: string; status: 'cancelled' }
 /** The score map shown by this preview, with the assembled source that produced it. */
-export type ShownResult = { source: string; distribution: ScoreDistribution; partial: boolean }
+export type ShownResult = {
+  source: string
+  distribution: ScoreDistribution
+  partial: boolean
+  comparability: readonly ResultComparabilityNotice[]
+}
 type World = ReturnType<EarthWorkspaceResources['acquireWorld']>
 export type Commands = {
   place: (reference: Reference) => void
@@ -450,7 +456,12 @@ export class EarthWorkspaceSession implements Commands {
       endStartupSpan('first-score')
       const partial = Boolean(points?.samples.some(point => point.partial))
       this.shownJob = job
-      this.shown = { source: job.source, distribution: lease.data.distribution, partial }
+      this.shown = {
+        source: job.source,
+        distribution: lease.data.distribution,
+        partial,
+        comparability: usedVariableComparisons(job.source, calls.map(call => call.body)),
+      }
       this.update({ shaderActive: true, shaderPartial: partial, status: '' })
       settlement = { source: job.source, status: 'ok', partial }
     } catch (error) {

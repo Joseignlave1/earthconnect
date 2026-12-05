@@ -17,6 +17,7 @@ import type { WgslDiagnostic } from './WgslEditor'
 import type { PreviewControl } from './assistantToolHost.ts'
 import { usePreviewControl } from './usePreviewControl.ts'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources'
+import ResultComparability from './ResultComparabilityView'
 import { formatPointCall, type PlanetaryCoordinates } from './planetaryPointCache.ts'
 import {
   createShaderPreviewQueue,
@@ -354,6 +355,77 @@ type SceneStatus = {
   retry: () => void
 }
 
+function SceneMapControls({
+  earth,
+  engine,
+  projection,
+  project,
+}: {
+  earth: boolean
+  engine: SceneEngine
+  projection: Projection
+  project: (projection: Projection) => void
+}) {
+  const showEarthTools = earth && engine.ready
+  const toggleProjection = projection === 'globe' ? 'plane' : 'globe'
+  return (
+    <>
+      {showEarthTools && (
+        <button
+          type="button"
+          title={projection === 'globe' ? 'Switch to flat map' : 'Switch to globe'}
+          onClick={() => project(toggleProjection)}
+        >
+          {projection === 'globe' ? 'Globe' : 'Flat map'}
+        </button>
+      )}
+      {showEarthTools && engine.mapName && (
+        <div className="sky-preview-legend">
+          <span>{engine.shaderActive ? 'Relative score' : 'Relative similarity'}</span>
+          <span
+            className="sky-preview-ramp"
+            role="img"
+            aria-label="Lower scores in dark purple to higher scores in pale yellow"
+          >
+            <span aria-hidden="true">Lower</span>
+            <i />
+            <span aria-hidden="true">Higher</span>
+          </span>
+        </div>
+      )}
+    </>
+  )
+}
+
+function PreviewRunStatus({
+  progress,
+  partial,
+  shaderError,
+  error,
+  retry,
+}: SceneStatus) {
+  return (
+    <>
+      {progress && <span role="status">{progress}</span>}
+      {partial && (
+        <span className="sky-preview-warning" role="status">
+          Planetary point coverage is partial.
+        </span>
+      )}
+      {(error || shaderError !== undefined) && (
+        <div className="sky-preview-error">
+          <span role="alert">{error || shaderError}</span>
+          {error && (
+            <button type="button" onClick={retry}>
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  )
+}
+
 function sceneStatus(earth: boolean, engine: SceneEngine, shaderError?: string): SceneStatus {
   const progress = (engine.busy || (earth && !engine.ready && !engine.error)) && engine.status
   const partial = earth && engine.shaderActive && engine.shaderPartial
@@ -497,53 +569,16 @@ function ScenePreviewFooter({
   project: (projection: Projection) => void
   status: SceneStatus
 }) {
-  const showEarthTools = earth && engine.ready
-  const toggleProjection = projection === 'globe' ? 'plane' : 'globe'
+  const shownResult = engine.shownResult()
   return (
     <footer className="sky-preview-footer" aria-label="Preview controls and status">
       {pointPicker}
-      {showEarthTools && (
-        <button
-          type="button"
-          title={projection === 'globe' ? 'Switch to flat map' : 'Switch to globe'}
-          onClick={() => project(toggleProjection)}
-        >
-          {projection === 'globe' ? 'Globe' : 'Flat map'}
-        </button>
-      )}
-      {showEarthTools && engine.mapName && (
-        <div className="sky-preview-legend">
-          <span>{engine.shaderActive ? 'Relative score' : 'Relative similarity'}</span>
-          <span
-            className="sky-preview-ramp"
-            role="img"
-            aria-label="Lower scores in dark purple to higher scores in pale yellow"
-          >
-            <span aria-hidden="true">Lower</span>
-            <i />
-            <span aria-hidden="true">Higher</span>
-          </span>
-        </div>
-      )}
+      <SceneMapControls earth={earth} engine={engine} projection={projection} project={project} />
+      <ResultComparability earth={earth} active={engine.shaderActive} result={shownResult} />
       {earth && engine.inspection && (
         <SceneInspection inspection={engine.inspection} shaderActive={engine.shaderActive} footer />
       )}
-      {progress && <span role="status">{progress}</span>}
-      {partial && (
-        <span className="sky-preview-warning" role="status">
-          Planetary point coverage is partial.
-        </span>
-      )}
-      {(error || shaderError !== undefined) && (
-        <div className="sky-preview-error">
-          <span role="alert">{error || shaderError}</span>
-          {error && (
-            <button type="button" onClick={retry}>
-              Retry
-            </button>
-          )}
-        </div>
-      )}
+      <PreviewRunStatus progress={progress} partial={partial} shaderError={shaderError} error={error} retry={retry} />
     </footer>
   )
 }

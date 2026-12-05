@@ -383,6 +383,69 @@
 .sky-preview-warning {
   color: var(--vscode-editorWarning-foreground, #e3b341);
 }
+
+.sky-comparability-notices {
+  position: relative;
+  z-index: 4;
+  max-width: min(480px, 76vw);
+  padding: 7px 10px;
+  border: 1px solid #f3cc8e66;
+  border-radius: 8px;
+  background: #100d18ed;
+  color: #f7f0f8;
+  font-size: 0.76rem;
+}
+
+.sky-comparability-notices > summary {
+  color: #f3cc8e;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.sky-comparability-notices ul {
+  display: grid;
+  gap: 9px;
+  max-height: 38svh;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sky-comparability-notices li {
+  padding-top: 8px;
+  border-top: 1px solid #e2cce433;
+}
+
+.sky-comparability-notices li p {
+  margin: 4px 0 0;
+  color: #d1c7d6;
+}
+
+.sky-comparability-class {
+  display: inline-block;
+  margin-left: 7px;
+  padding: 1px 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  text-transform: capitalize;
+  white-space: nowrap;
+}
+
+.sky-comparability-class--direct {
+  color: #9ce3bd;
+}
+
+.sky-comparability-class--derived {
+  color: #a9d2ff;
+}
+
+.sky-comparability-class--conceptual,
+.sky-comparability-class--contextual {
+  color: #f3cc8e;
+}
+
 .sky-preview-error {
   color: var(--vscode-editorError-foreground, #ff7b72);
   overflow-wrap: anywhere;
