@@ -326,12 +326,21 @@ ${fields
     ),
     ...Object.values(bodies).map(
       ({ type, groups }) => `struct ${type} {
+  // Point latitude, positive north.
+  // Unit: degrees
   latitude_deg: f32,
+  // East-positive point longitude.
+  // Unit: degrees
   longitude_deg: f32,
   // A sampled response may omit individual measurements. Use has_data.
+  // Unit: not applicable
   sampled: bool,
+  // True when some applicable sources failed, timed out, or returned partial data.
+  // Unit: not applicable
   partial: bool,
-${groups.map(group => `  ${group.name}: ${group.type},`).join('\n')}
+${groups.map(group => `  // Group of ${group.name} measurements.
+  // Unit: not applicable
+  ${group.name}: ${group.type},`).join('\n')}
 }`,
     ),
   ].join('\n\n') + '\n'
