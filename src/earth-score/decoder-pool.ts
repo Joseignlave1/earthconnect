@@ -1,5 +1,5 @@
 import type { createDecoder, DecodeRequest } from './decode.ts'
-import type { DecodeResult } from './decode.worker.ts'
+import type { DecodeResult } from './decoder-entry.worker.ts'
 import { createDecoderWorker } from './decoder-worker.ts'
 
 type Job = {
@@ -8,7 +8,44 @@ type Job = {
   reject: (error: unknown) => void
 }
 
-type Slot = { worker: Worker; ready: boolean; sentModule: boolean; job?: Job }
+type Slot = { worker: Worker; ready: boolean; dispatched: boolean; job?: Job }
+
+function addWorker(slots: Slot[], schedule: () => void, close: (reason: unknown) => void, isClosed: () => boolean) {
+  let worker: Worker
+  try {
+    worker = createDecoderWorker()
+  } catch {
+    return
+  }
+  const slot: Slot = { worker, ready: false, dispatched: false }
+  slots.push(slot)
+  worker.onmessage = ({ data }: MessageEvent<DecodeResult>) => {
+    if ('ready' in data) {
+      slot.ready = true
+      schedule()
+      return
+    }
+    const job = slot.job
+    slot.job = undefined
+    if (!job) return
+    if ('error' in data) job.reject(new Error(data.error))
+    else job.resolve(data.packed)
+    schedule()
+  }
+  worker.onerror = event => {
+    event.preventDefault()
+    if (isClosed()) return
+    if (slot.ready) {
+      close(new Error(event.message || 'Earth Score decoder worker failed'))
+      return
+    }
+    // Keep queued frames intact until a worker confirms it can accept them.
+    worker.terminate()
+    slots.splice(slots.indexOf(slot), 1)
+    schedule()
+  }
+  worker.onmessageerror = () => close(new Error('Earth Score decoder message could not be read'))
+}
 
 export function createDecoderPool(count: number, signal: AbortSignal) {
   const slots: Slot[] = []
@@ -41,8 +78,11 @@ export function createDecoderPool(count: number, signal: AbortSignal) {
     if (!job) return
     slot.job = job
     try {
-      const message = !slot.sentModule && compiledModule ? { ...job.request, module: compiledModule } : job.request
-      if (compiledModule) slot.sentModule = true
+      // Attach the shared compiled WASM module only on a worker's first request;
+      // subsequent jobs reuse the decoder instance already initialized in that worker.
+      const attachModule = !slot.dispatched && compiledModule !== undefined
+      slot.dispatched = true
+      const message = attachModule ? { ...job.request, module: compiledModule } : job.request
       const transfer = job.request.frame instanceof ArrayBuffer ? [job.request.frame] : []
       slot.worker.postMessage(message, transfer)
     } catch (error) {
@@ -57,8 +97,9 @@ export function createDecoderPool(count: number, signal: AbortSignal) {
       if (!idle) break
       start(idle)
     }
-    if (!slots.length && !fallbackJob && pending.length) {
-      const job = pending.shift()!
+    if (!slots.length && !fallbackJob) {
+      const job = pending.shift()
+      if (!job) return
       fallbackJob = job
       // Let the browser update the UI between chunks when workers cannot start.
       setTimeout(() => {
@@ -89,42 +130,7 @@ export function createDecoderPool(count: number, signal: AbortSignal) {
       },
       () => undefined,
     )
-  for (let i = 0; i < count; i++) {
-    let worker: Worker
-    try {
-      worker = createDecoderWorker()
-    } catch {
-      continue
-    }
-    const slot: Slot = { worker, ready: false, sentModule: false }
-    slots.push(slot)
-    worker.onmessage = ({ data }: MessageEvent<DecodeResult>) => {
-      if ('ready' in data) {
-        slot.ready = true
-        schedule()
-        return
-      }
-      const job = slot.job
-      slot.job = undefined
-      if (!job) return
-      if ('error' in data) job.reject(new Error(data.error))
-      else job.resolve(data.packed)
-      schedule()
-    }
-    worker.onerror = event => {
-      event.preventDefault()
-      if (closed !== undefined) return
-      if (slot.ready) {
-        close(new Error(event.message || 'Earth Score decoder worker failed'))
-        return
-      }
-      // Keep queued frames intact until a worker confirms it can accept them.
-      worker.terminate()
-      slots.splice(slots.indexOf(slot), 1)
-      schedule()
-    }
-    worker.onmessageerror = () => close(new Error('Earth Score decoder message could not be read'))
-  }
+  for (let i = 0; i < count; i++) addWorker(slots, schedule, close, () => closed !== undefined)
 
   return {
     decode(request: DecodeRequest) {

@@ -1,3 +1,4 @@
+import { ignoreRejection } from './gpu.ts'
 import { GRID_WIDTH, PIXELS_PER_SITE } from './layout.ts'
 import {
   PLANET_NO_DATA,
@@ -8,78 +9,108 @@ import {
   type PlanetaryShaderData,
 } from './planetShaderSchema.ts'
 import { TILE_SIZE, WORKGROUP_SIZE, type ScoreManifest } from './manifest.ts'
-import { SCORE_MAX, SCORE_MISSING, sourceCodeWGSL } from './scoring.ts'
+import { SCORE_MAX, SCORE_MISSING, scoreLookupLayout, sourceCodeWGSL } from './scoring.ts'
+import { wgslTokens } from './wgslLex.ts'
+
+export type ScoreShaderFieldDescriptor = Readonly<{
+  name: string
+  type: 'f32'
+  kind: 'measurement' | 'coverage'
+  unit: string
+  description: string
+}>
+
+export type EarthCellFieldDescriptor = Readonly<{
+  name: string
+  type: 'f32' | 'u32'
+  kind: 'measurement' | 'coverage' | 'coordinate'
+  unit: string
+  description: string
+}>
+
+function measurement<Name extends string, Unit extends string, Description extends string>(
+  name: Name,
+  unit: Unit,
+  description: Description,
+) {
+  return { name, type: 'f32', kind: 'measurement', unit, description } as const
+}
+
+function coverage<Name extends string, Description extends string>(name: Name, description: Description) {
+  return { name, type: 'f32', kind: 'coverage', unit: '0–1', description } as const
+}
 
 export const SCORE_SHADER_FIELDS = [
-  { name: 'elevation_median_m', unit: 'm', description: 'Median terrain elevation' },
-  { name: 'slope_mean_deg', unit: '°', description: 'Mean terrain slope' },
-  { name: 'relief_5km_m', unit: 'm', description: 'Elevation range across a 5 km neighborhood' },
-  { name: 'relief_21km_m', unit: 'm', description: 'Elevation range across a 21 km neighborhood' },
-  { name: 'tpi_5km_m', unit: 'm', description: 'Elevation relative to the surrounding 5 km terrain' },
-  { name: 'tpi_21km_m', unit: 'm', description: 'Elevation relative to the surrounding 21 km terrain' },
-  { name: 'annual_precip_mm', unit: 'mm/year', description: 'Annual total precipitation' },
-  { name: 'coldest_month_air_c', unit: '°C', description: 'Mean air temperature in the coldest month' },
-  { name: 'warmest_month_air_c', unit: '°C', description: 'Mean air temperature in the warmest month' },
-  { name: 'bare_fraction', unit: '0–1', description: 'Fraction of the cell with bare ground' },
-  { name: 'permanent_snow_ice_fraction', unit: '0–1', description: 'Fraction with permanent snow or ice' },
-  { name: 'permafrost_fraction', unit: '0–1', description: 'Fraction with mapped permafrost' },
-  {
-    name: 'dominant_lithology_code',
-    unit: 'category code',
-    description: 'Dominant lithology class. Compare codes for equality.',
-  },
-  { name: 'surface_day_c', unit: '°C', description: 'Daytime land surface temperature' },
-  { name: 'surface_night_c', unit: '°C', description: 'Nighttime land surface temperature' },
-  { name: 'surface_mean_c', unit: '°C', description: 'Mean land surface temperature' },
-  { name: 'surface_low_c', unit: '°C', description: 'Coldest land surface temperature composite' },
-  { name: 'surface_high_c', unit: '°C', description: 'Hottest land surface temperature composite' },
-  { name: 'surface_range_c', unit: '°C', description: 'Land surface temperature range' },
-  { name: 'landcover_valid_fraction', unit: '0–1', description: 'Valid land-cover observations' },
-  { name: 'terrain_valid_fraction', unit: '0–1', description: 'Valid terrain observations' },
-  { name: 'permafrost_valid_fraction', unit: '0–1', description: 'Valid permafrost observations' },
-  { name: 'surface_day_valid_fraction', unit: '0–1', description: 'Valid daytime surface temperature observations' },
-  {
-    name: 'surface_night_valid_fraction',
-    unit: '0–1',
-    description: 'Valid nighttime surface temperature observations',
-  },
-  {
-    name: 'surface_paired_valid_fraction',
-    unit: '0–1',
-    description: 'Valid paired daytime and nighttime observations',
-  },
-] as const
+  measurement('elevation_median_m', 'm', 'Median terrain elevation'),
+  measurement('slope_mean_deg', '°', 'Mean terrain slope'),
+  measurement('relief_5km_m', 'm', 'Elevation range across a 5 km neighborhood'),
+  measurement('relief_21km_m', 'm', 'Elevation range across a 21 km neighborhood'),
+  measurement('tpi_5km_m', 'm', 'Elevation relative to the surrounding 5 km terrain'),
+  measurement('tpi_21km_m', 'm', 'Elevation relative to the surrounding 21 km terrain'),
+  measurement('annual_precip_mm', 'mm/year', 'Annual total precipitation'),
+  measurement('coldest_month_air_c', '°C', 'Mean air temperature in the coldest month'),
+  measurement('warmest_month_air_c', '°C', 'Mean air temperature in the warmest month'),
+  measurement('bare_fraction', '0–1', 'Fraction of the cell with bare ground'),
+  measurement('permanent_snow_ice_fraction', '0–1', 'Fraction with permanent snow or ice'),
+  measurement('permafrost_fraction', '0–1', 'Fraction with mapped permafrost'),
+  measurement('dominant_lithology_code', 'category code', 'Dominant lithology class. Compare codes for equality.'),
+  measurement('surface_day_c', '°C', 'Daytime land surface temperature'),
+  measurement('surface_night_c', '°C', 'Nighttime land surface temperature'),
+  measurement('surface_mean_c', '°C', 'Mean land surface temperature'),
+  measurement('surface_low_c', '°C', 'Coldest land surface temperature composite'),
+  measurement('surface_high_c', '°C', 'Hottest land surface temperature composite'),
+  measurement('surface_range_c', '°C', 'Land surface temperature range'),
+  coverage('landcover_valid_fraction', 'Valid land-cover observations'),
+  coverage('terrain_valid_fraction', 'Valid terrain observations'),
+  coverage('permafrost_valid_fraction', 'Valid permafrost observations'),
+  coverage('surface_day_valid_fraction', 'Valid daytime surface temperature observations'),
+  coverage('surface_night_valid_fraction', 'Valid nighttime surface temperature observations'),
+  coverage('surface_paired_valid_fraction', 'Valid paired daytime and nighttime observations'),
+] as const satisfies readonly ScoreShaderFieldDescriptor[]
+
+export const SCORE_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set(
+  SCORE_SHADER_FIELDS.filter(field => field.kind === 'measurement').map(field => field.name),
+)
+
+export const SCORE_COVERAGE_FIELDS: ReadonlySet<string> = new Set(
+  SCORE_SHADER_FIELDS.filter(field => field.kind === 'coverage').map(field => field.name),
+)
 
 const coordinateFields = [
   {
     name: 'latitude_deg',
     type: 'f32',
+    kind: 'coordinate',
     unit: '°',
     description: 'Cell-center latitude, positive north. NO_DATA outside the Earth footprint.',
   },
   {
     name: 'longitude_deg',
     type: 'f32',
+    kind: 'coordinate',
     unit: '°',
     description: 'Cell-center longitude, positive east. NO_DATA outside the Earth footprint.',
   },
   {
     name: 'grid_x',
     type: 'u32',
+    kind: 'coordinate',
     unit: 'column',
     description: 'Zero-based column of the full sinusoidal raster, increasing rightward.',
   },
   {
     name: 'grid_y',
     type: 'u32',
+    kind: 'coordinate',
     unit: 'row',
     description: 'Zero-based row of the full sinusoidal raster, increasing southward.',
   },
-] as const
+] as const satisfies readonly EarthCellFieldDescriptor[]
+
+export const EARTH_CELL_FIELDS: readonly EarthCellFieldDescriptor[] = [...SCORE_SHADER_FIELDS, ...coordinateFields]
 
 const earthScorePrelude = /* wgsl */ `struct EarthCell {
-${SCORE_SHADER_FIELDS.map(({ name, unit, description }) => `  // ${description} (${unit})\n  ${name}: f32,`).join('\n')}
-${coordinateFields.map(({ name, type, unit, description }) => `  // ${description} (${unit})\n  ${name}: ${type},`).join('\n')}
+${EARTH_CELL_FIELDS.map(({ name, type, unit, description }) => `  // ${description} (${unit})\n  ${name}: ${type},`).join('\n')}
 }
 const NO_DATA = ${PLANET_NO_DATA.toExponential()};
 const NO_SCORE = -1.0;
@@ -172,46 +203,84 @@ function sourceLocation(source: string, offset: number, length: number) {
 }
 
 function inspectSource(source: string) {
-  const lex = /\s+|\/\/[^\n]*|\/\*|[\p{ID_Start}_][\p{ID_Continue}_]*|[^]/gu
   let previous = ''
   let scoreLocation: ReturnType<typeof sourceLocation> | undefined
   const identifiers = new Set<string>()
-  for (let match = lex.exec(source); match; match = lex.exec(source)) {
-    const text = match[0]
-    if (text.startsWith('//') || /^\s/u.test(text)) continue
-    if (text === '/*') {
-      const comments = /\/\*|\*\//g
-      comments.lastIndex = lex.lastIndex
-      let depth = 1
-      for (let next = comments.exec(source); next; next = comments.exec(source)) {
-        depth += next[0] === '/*' ? 1 : -1
-        if (!depth) break
-      }
-      if (depth) break // Report the syntax error through the WGSL compiler.
-      lex.lastIndex = comments.lastIndex
-      continue
-    }
+  for (const { text, offset, identifier } of wgslTokens(source)) {
     if (previous === '@' && (text === 'group' || text === 'binding')) {
       throw new ScoreShaderError([
         {
-          ...sourceLocation(source, match.index, text.length),
+          ...sourceLocation(source, offset, text.length),
           message:
             'GPU resource bindings are supplied by the score engine. Use the EarthCell argument to access the data.',
           severity: 'error',
         },
       ])
     }
-    if (previous === 'fn' && text === 'score') scoreLocation = sourceLocation(source, match.index, text.length)
-    if (text.length > 1 || /[\p{ID_Start}_]/u.test(text)) identifiers.add(text)
+    if (previous === 'fn' && text === 'score') scoreLocation = sourceLocation(source, offset, text.length)
+    if (identifier) identifiers.add(text)
     previous = text
   }
   return { scoreLocation, identifiers }
 }
 
-// Let the WGSL compiler validate the editable module. The engine adds the
-// one entry point it invokes and chooses private identifiers absent from the
-// submitted code. User functions, constants, and locals can use any name.
-export function prepareScoreShader(source: string, manifest: ScoreManifest, planetary?: PlanetaryShaderData) {
+function scoreEntryPoint(internal: string, publication?: string) {
+  if (!publication)
+    return /* wgsl */ `
+@compute @workgroup_size(${WORKGROUP_SIZE})
+fn ${internal}dispatch(@builtin(global_invocation_id) id: vec3u) {
+  let rows = arrayLength(&${internal}scores);
+  if (id.x >= rows) { return; }
+  ${internal}scores[id.x] = ${internal}evaluate(rows, id.x, ${internal}first_site);
+}
+`
+  return /* wgsl */ `
+${publication.replaceAll(/\bBatchParams\b|publish_/g, name => (name === 'BatchParams' ? `${internal}BatchParams` : internal))}
+var<workgroup> ${internal}pair_codes: array<u32, ${WORKGROUP_SIZE}>;
+
+@compute @workgroup_size(${WORKGROUP_SIZE})
+fn ${internal}dispatch(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_index) local: u32,
+) {
+  let batch = ${internal}batch;
+  let rows = (batch._pad & 65535u) * ${internal}TILE_CELLS;
+  let firstRow = batch.firstChunkTile * ${internal}TILE_CELLS;
+  let endRow = firstRow + (batch._pad >> 16u) * ${internal}TILE_CELLS;
+  let firstSite = batch.firstSite - batch.firstChunkTile;
+  let groupStart = (firstRow / ${WORKGROUP_SIZE}u + group.x) * ${WORKGROUP_SIZE}u;
+  let row = groupStart + local;
+  var lo = ${internal}MISSING;
+  // Retain one score call per invocation and the standalone chunk's workgroup
+  // boundaries. Overlapping boundary lanes evaluate, then publish only owned rows.
+  if (row < rows) { lo = ${internal}evaluate(rows, row, firstSite); }
+  ${internal}pair_codes[local] = lo;
+  workgroupBarrier();
+  let hi = ${internal}pair_codes[local | 1u];
+  let inBounds = (local & 1u) == 0u && row >= firstRow && row < endRow;
+  if (inBounds) {
+    let pixel = row % ${internal}TILE_CELLS;
+    let id = vec3u((pixel % ${internal}SIZE) / 2u, pixel / ${internal}SIZE, (row - firstRow) / ${internal}TILE_CELLS);
+    ${internal}storePair(id, batch.packLayerOffset, vec2u(${internal}SIZE), lo, hi);
+  }
+  let shard = (group.x + batch.firstSite * 11u) % ${internal}HISTOGRAM_SHARDS;
+  let peak = ${internal}statistics(shard, local, local, inBounds, lo, hi);
+  if (peak > 0u) {
+    let winner = groupStart + 255u - (peak & 255u);
+    ${internal}tilePeak(firstSite + winner / ${internal}TILE_CELLS, winner % ${internal}TILE_CELLS, peak);
+  }
+}
+`
+}
+
+// The compiler validates editable WGSL with private identifiers chosen to
+// avoid collisions with names in the submitted module.
+export function prepareScoreShader(
+  source: string,
+  manifest: ScoreManifest,
+  planetary?: PlanetaryShaderData,
+  publication?: string,
+) {
   const lowered = lowerPlanetaryCalls(source, planetary)
   source = lowered.source.replace(/\r\n?/g, '\n')
   const { scoreLocation, identifiers } = inspectSource(source)
@@ -225,7 +294,9 @@ export function prepareScoreShader(source: string, manifest: ScoreManifest, plan
     if (column < 0 || !identifiers.has(name)) return 'NO_DATA'
     readsColumns = true
     const { origin, denominator } = manifest.encodings[column]
-    return `${internal}value(rows, ${column}u, row, ${origin}i, ${denominator}.0)`
+    const denomText = denominator.toString()
+    const denomLiteral = /[.e]/.test(denomText) ? denomText : `${denomText}.0`
+    return `${internal}value(rows, ${column}u, row, ${origin}i, ${denomLiteral})`
   })
   const needsGeo = identifiers.has('latitude_deg') || identifiers.has('longitude_deg')
   const needsGrid = needsGeo || identifiers.has('grid_x') || identifiers.has('grid_y')
@@ -240,28 +311,28 @@ fn ${internal}value(rows: u32, field: u32, row: u32, origin: i32, denominator: f
   return f32(i32(code) - origin) / denominator;
 }`
     : ''
-  const geometry = manifest.columns.length * 65536
+  const lookupLayout = scoreLookupLayout(manifest)
   const gridCode = needsGrid
     ? `
-  let site = ${internal}first_site + row / ${PIXELS_PER_SITE}u;
+  let site = first_site + row / ${PIXELS_PER_SITE}u;
   let pixel = row % ${PIXELS_PER_SITE}u;
-  let origin = ${internal}lookup[${geometry}u + site];
+  let origin = ${internal}lookup[${lookupLayout.siteOriginsOffset}u + site];
   let grid_x = origin % ${GRID_WIDTH}u + pixel % ${TILE_SIZE}u;
   let grid_y = origin / ${GRID_WIDTH}u + pixel / ${TILE_SIZE}u;`
     : ''
   const geoCode = needsGeo
     ? `
-  let location = ${geometry + manifest.sites.length}u + grid_y * 3u;
+  let location = ${lookupLayout.rowGeometryOffset}u + grid_y * ${lookupLayout.rowStride}u;
   let x_offset = f32(grid_x) + 0.5 - ${GRID_WIDTH / 2}.0;
-  let inside = abs(x_offset) < f32(${internal}lookup[location + 2u]);
-  let latitude = select(NO_DATA, bitcast<f32>(${internal}lookup[location]), inside);
-  let longitude = select(NO_DATA, x_offset * bitcast<f32>(${internal}lookup[location + 1u]), inside);`
+  let inside = abs(x_offset) < f32(${internal}lookup[location + ${lookupLayout.validHalfWidthOffset}u]);
+  let latitude = select(NO_DATA, bitcast<f32>(${internal}lookup[location + ${lookupLayout.latitudeOffset}u]), inside);
+  let longitude = select(NO_DATA, x_offset * bitcast<f32>(${internal}lookup[location + ${lookupLayout.lonScaleOffset}u]), inside);`
     : ''
   const bindings = [
     readsColumns && `@group(0) @binding(0) var<storage, read> ${internal}packed_input: array<u32>;`,
-    `@group(0) @binding(1) var<storage, read_write> ${internal}scores: array<u32>;`,
+    !publication && `@group(0) @binding(1) var<storage, read_write> ${internal}scores: array<u32>;`,
     needsGrid && `@group(0) @binding(2) var<storage, read> ${internal}lookup: array<u32>;`,
-    needsGrid && `@group(0) @binding(4) var<uniform> ${internal}first_site: u32;`,
+    !publication && `@group(0) @binding(4) var<uniform> ${internal}first_site: u32;`,
   ]
     .filter(Boolean)
     .join('\n')
@@ -269,26 +340,22 @@ fn ${internal}value(rows: u32, field: u32, row: u32, origin: i32, denominator: f
 ${bindings}
 ${engineCode}
 ${planetShaderFunctions(internal, lowered.slots)}
-@compute @workgroup_size(${WORKGROUP_SIZE})
-fn ${internal}dispatch(@builtin(global_invocation_id) id: vec3u) {
-  let rows = arrayLength(&${internal}scores);
-  let row = id.x;
-  if (row >= rows) { return; }${gridCode}${geoCode}
+fn ${internal}evaluate(rows: u32, row: u32, first_site: u32) -> u32 {${gridCode}${geoCode}
   let result: f32 = score(EarthCell(
     ${fields.join(',\n    ')},
     ${needsGeo ? 'latitude, longitude' : 'NO_DATA, NO_DATA'}, ${needsGrid ? 'grid_x, grid_y' : '0u, 0u'}
   ));
   let exponent = bitcast<u32>(result) & 0x7f800000u;
   if (exponent == 0x7f800000u || result < 0.0) {
-    ${internal}scores[row] = ${SCORE_MISSING}u;
-  } else {
-    let scaled = clamp(result, 0.0, 1.0) * ${SCORE_MAX}.0;
-    let whole = u32(floor(scaled));
-    let fraction = scaled - f32(whole);
-    let up = fraction > 0.5 || (fraction == 0.5 && (whole & 1u) != 0u);
-    ${internal}scores[row] = whole + select(0u, 1u, up);
+    return ${SCORE_MISSING}u;
   }
+  let scaled = clamp(result, 0.0, 1.0) * ${SCORE_MAX}.0;
+  let whole = u32(floor(scaled));
+  let fraction = scaled - f32(whole);
+  let up = fraction > 0.5 || (fraction == 0.5 && (whole & 1u) != 0u);
+  return whole + select(0u, 1u, up);
 }
+${scoreEntryPoint(internal, publication)}
 `
   return {
     code: source + '\n' + scorePrelude + suffix,
@@ -312,7 +379,7 @@ export async function makeScorePipeline(
     module = device.createShaderModule({ label: 'Custom Earth score function', code: shader.code })
   } finally {
     validation = device.popErrorScope()
-    void validation.catch(() => {})
+    ignoreRejection(validation)
   }
   const info = module.getCompilationInfo()
   const pipeline = device

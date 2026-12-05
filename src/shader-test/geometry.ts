@@ -1,4 +1,7 @@
-export type Vec3 = [number, number, number]
+import { buildPickingBlocks, intersectPickingGrid } from './gridPicking.ts'
+import { vec3Dot, vec3Sub, type MutableVec3 } from './vec3.ts'
+
+export type Vec3 = MutableVec3
 export type Rotation = [number, number, number, number]
 export type Selection = { longitude: number; latitude: number; position: Vec3; elevation?: number }
 export type Camera = {
@@ -15,6 +18,24 @@ export const COLUMNS = 512
 export const ROWS = 256
 export const EARTH_AXIS = 6378137
 export const EARTH_FLATTENING = 1 / 298.257223563
+export const EARTH_E2 = EARTH_FLATTENING * (2 - EARTH_FLATTENING)
+
+export function sphericalNormal(longitude: number, latitude: number): Vec3 {
+  if (Math.abs(latitude) === Math.PI / 2) return [0, Math.sign(latitude), 0]
+  const c = Math.cos(latitude)
+  return [c * Math.sin(longitude), Math.sin(latitude), c * Math.cos(longitude)]
+}
+
+export function wgs84UnitPoint(longitude: number, latitude: number, heightRatio = 0): Vec3 {
+  const cos = Math.abs(latitude) === Math.PI / 2 ? 0 : Math.cos(latitude)
+  const sin = Math.sin(latitude)
+  const n = 1 / Math.sqrt(1 - EARTH_E2 * sin * sin)
+  return [
+    (n + heightRatio) * cos * Math.sin(longitude),
+    (n * (1 - EARTH_E2) + heightRatio) * sin,
+    (n + heightRatio) * cos * Math.cos(longitude),
+  ]
+}
 
 export function ease(value: number) {
   return value * value * (3 - 2 * value)
@@ -70,17 +91,10 @@ export function surfacePoint(
   elevation = 0,
   exaggeration = 1,
 ): Vec3 {
-  const cos = Math.abs(latitude) === Math.PI / 2 ? 0 : Math.cos(latitude),
-    sin = Math.sin(latitude)
-  const e2 = EARTH_FLATTENING * (2 - EARTH_FLATTENING)
-  const n = 1 / Math.sqrt(1 - e2 * sin * sin)
   const height = (Math.max(0, elevation) / EARTH_AXIS) * exaggeration
+  const [sx, sy, sz] = wgs84UnitPoint(longitude, latitude, height)
   const [px, py] = equalEarthProject(longitude, latitude)
-  return [
-    px * (1 - morph) + (n + height) * cos * Math.sin(longitude) * morph,
-    py * (1 - morph) + (n * (1 - e2) + height) * sin * morph,
-    height * (1 - morph) + (n + height) * cos * Math.cos(longitude) * morph,
-  ]
+  return [px * (1 - morph) + sx * morph, py * (1 - morph) + sy * morph, height * (1 - morph) + sz * morph]
 }
 
 // Compose in camera space: dragging always turns around the current screen axes,
@@ -93,6 +107,22 @@ export function orbitRotation(rotation: Rotation, horizontal: number, vertical: 
     dy = horizontal * scale,
     dw = Math.cos(angle / 2)
   return composeRotation(rotation, [dx, dy, 0, dw])
+}
+
+/**
+ * Production globe pointer-drag rotation: converts screen-space pixel deltas from the
+ * grab point into screen-axis orbit angles scaled by the visible altitude above the surface.
+ */
+export function dragGlobeRotation(
+  camera: Camera,
+  fallbackRotation: Rotation,
+  dxPx: number,
+  dyPx: number,
+  viewportHeight: number,
+  morph = 1,
+): Rotation {
+  const scale = (2 * Math.tan(FOV / 2) * Math.max(0.001, camera.distance - ease(morph))) / Math.max(1, viewportHeight)
+  return orbitRotation(camera.rotation ?? fallbackRotation, dxPx * scale, dyPx * scale)
 }
 
 function composeRotation(a: Rotation, b: Rotation): Rotation {
@@ -121,52 +151,6 @@ export function cameraBasis(camera: Camera) {
   }
   const eye = back.map((value, i) => value * distance + (camera.center?.[i] ?? 0)) as Vec3
   return { right, up, back, eye }
-}
-
-// The grabbed position is fixed in world space. Its distance to the orbit center
-// is invariant, so intersect the cursor ray with that radius in camera space,
-// then rotate that intersection onto the grab. This includes perspective/zoom
-// and preserves the exact picked terrain point rather than an approximate sphere.
-// Pass the camera captured at grab time for a conservative arcball: each result
-// depends on the current cursor and starting pose, not the path between them.
-export function grabRotation(camera: Camera, anchor: Vec3, ndcX: number, ndcY: number): Rotation {
-  const rotation = camera.rotation ?? orbitRotation(orbitRotation([0, 0, 0, 1], -camera.yaw, 0), 0, camera.pitch)
-  const relative = sub(anchor, camera.center ?? [0, 0, 0]),
-    radius = Math.hypot(...relative)
-  if (radius < 1e-10) return rotation
-  const { right, up, back } = cameraBasis(camera)
-  const local: Vec3 = [dot(relative, right), dot(relative, up), dot(relative, back)]
-  const tangent = Math.tan(FOV / 2),
-    d = camera.distance
-  let x = ndcX * tangent * camera.aspect,
-    y = ndcY * tangent
-  const slope = Math.hypot(x, y),
-    horizon = radius / Math.sqrt(Math.max(1e-12, d * d - radius * radius))
-  // A point cannot project beyond the globe's silhouette. Follow the nearest
-  // horizon position while the cursor is outside, and resume on re-entry.
-  if (slope > horizon) {
-    x *= horizon / slope
-    y *= horizon / slope
-  }
-  const a = 1 + x * x + y * y
-  const root = Math.sqrt(Math.max(0, d * d - a * (d * d - radius * radius)))
-  const near = (d - root) / a,
-    far = (d + root) / a
-  // Terrain at the limb can lie on either side of its constant-radius sphere.
-  const at = (t: number): Vec3 => [x * t, y * t, d - t]
-  const qNear = at(near),
-    qFar = at(far)
-  const q = dot(qNear, local) >= dot(qFar, local) ? qNear : qFar
-  const from = q.map(value => value / radius) as Vec3,
-    to = local.map(value => value / radius) as Vec3
-  let axis = cross(from, to),
-    w = 1 + dot(from, to)
-  if (w < 1e-10) {
-    axis = cross(from, Math.abs(from[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0])
-    w = 0
-  }
-  const length = Math.hypot(...axis, w)
-  return composeRotation(rotation, [axis[0] / length, axis[1] / length, axis[2] / length, w / length])
 }
 
 export function grabCenter(camera: Camera, anchor: Vec3, ndcX: number, ndcY: number): Vec3 {
@@ -231,7 +215,15 @@ export function cameraMatrix(camera: Camera): Float32Array {
   return result
 }
 
-export function createMesh(columns = COLUMNS, rows = ROWS) {
+type Mesh = Readonly<{ columns: number; rows: number; uv: ArrayLike<number>; indices: ArrayLike<number> }>
+let sharedGrid: Mesh | undefined
+
+export function createMesh(columns = COLUMNS, rows = ROWS): Mesh {
+  if (columns === COLUMNS && rows === ROWS) return (sharedGrid ??= Object.freeze(buildGrid(columns, rows)))
+  return buildGrid(columns, rows)
+}
+
+function buildGrid(columns: number, rows: number): Mesh {
   const uv = new Float32Array((columns + 1) * (rows + 1) * 2)
   for (let y = 0; y <= rows; y++)
     for (let x = 0; x <= columns; x++) {
@@ -246,102 +238,128 @@ export function createMesh(columns = COLUMNS, rows = ROWS) {
         b = a + 1,
         c = a + columns + 1,
         d = c + 1
-      indices.set([a, b, c, b, d, c], (y * columns + x) * 6)
+      const i = (y * columns + x) * 6
+      indices[i] = a
+      indices[i + 1] = b
+      indices[i + 2] = c
+      indices[i + 3] = b
+      indices[i + 4] = d
+      indices[i + 5] = c
     }
   return { uv, indices, columns, rows }
 }
 
-const sub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-const cross = (a: Vec3, b: Vec3): Vec3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-]
-const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+const sub = vec3Sub
+const dot = vec3Dot
 
-type TerrainSurface = { heightAt: (longitude: number, latitude: number) => number; exaggeration: number }
-type PickBlock = { x: number; y: number; endX: number; endY: number; min: Vec3; max: Vec3 }
-type PickGeometry = { vertices: Vec3[]; blocks: PickBlock[] }
-
-function preparePickGeometry(
-  mesh: ReturnType<typeof createMesh>,
-  morph: number,
-  terrain?: TerrainSurface,
-): PickGeometry {
-  const vertices: Vec3[] = []
-  for (let i = 0; i < mesh.uv.length; i += 2) {
-    const longitude = (mesh.uv[i] - 0.5) * Math.PI * 2,
-      latitude = (mesh.uv[i + 1] - 0.5) * Math.PI
-    vertices.push(
-      surfacePoint(longitude, latitude, morph, terrain?.heightAt(longitude, latitude), terrain?.exaggeration),
-    )
-  }
-  const blocks: PickBlock[] = []
-  for (let y = 0; y < mesh.rows; y += 8)
-    for (let x = 0; x < mesh.columns; x += 8) {
-      const endX = Math.min(x + 8, mesh.columns),
-        endY = Math.min(y + 8, mesh.rows)
-      const min: Vec3 = [Infinity, Infinity, Infinity],
-        max: Vec3 = [-Infinity, -Infinity, -Infinity]
-      for (let row = y; row <= endY; row++)
-        for (let col = x; col <= endX; col++) {
-          const vertex = vertices[row * (mesh.columns + 1) + col]
-          for (let axis = 0; axis < 3; axis++) {
-            min[axis] = Math.min(min[axis], vertex[axis])
-            max[axis] = Math.max(max[axis], vertex[axis])
-          }
-        }
-      blocks.push({ x, y, endX, endY, min, max })
-    }
-  return { vertices, blocks }
+type TerrainSurface = {
+  heightAt: (longitude: number, latitude: number) => number
+  exaggeration: number
+  revision?: object
+}
+type PickGeometry = {
+  columns: number
+  indices: ArrayLike<number>
+  positions: Float64Array
+  unitDisp: Float64Array
+  exaggeration: number
+  maxExaggeration: number
+  blocks: ReturnType<typeof buildPickingBlocks>
 }
 
-function intersectsBlock(block: PickBlock, eye: Vec3, direction: Vec3, nearest: number) {
-  let near = 0,
-    far = nearest
-  for (let axis = 0; axis < 3; axis++) {
-    const min = block.min[axis] - 1e-9,
-      max = block.max[axis] + 1e-9
-    if (Math.abs(direction[axis]) < 1e-15) {
-      if (eye[axis] < min || eye[axis] > max) return false
+function preparePickGeometry(mesh: Mesh, morph: number, terrain?: TerrainSurface): PickGeometry {
+  const vertexCount = mesh.uv.length / 2
+  const positions = new Float64Array(vertexCount * 3)
+  const unitDisp = new Float64Array(vertexCount * 3)
+  const exaggeration = terrain?.exaggeration ?? 1
+  const maxExaggeration = Math.max(30, exaggeration)
+  const im = 1 - morph
+  const oneMinusE2 = 1 - EARTH_E2
+  for (let i = 0, o = 0; i < mesh.uv.length; i += 2, o += 3) {
+    const longitude = (mesh.uv[i] - 0.5) * Math.PI * 2
+    const latitude = (mesh.uv[i + 1] - 0.5) * Math.PI
+    const sinLat = Math.sin(latitude)
+    const cosLat = Math.abs(latitude) >= Math.PI / 2 - 1e-7 ? 0 : Math.cos(latitude)
+    const nx = cosLat * Math.sin(longitude)
+    const ny = sinLat
+    const nz = cosLat * Math.cos(longitude)
+    const n = 1 / Math.sqrt(1 - EARTH_E2 * sinLat * sinLat)
+    if (morph >= 1) {
+      positions[o] = n * nx
+      positions[o + 1] = n * oneMinusE2 * ny
+      positions[o + 2] = n * nz
     } else {
-      const a = (min - eye[axis]) / direction[axis],
-        b = (max - eye[axis]) / direction[axis]
-      near = Math.max(near, Math.min(a, b))
-      far = Math.min(far, Math.max(a, b))
-      if (near > far) return false
+      const [px, py] = equalEarthProject(longitude, latitude)
+      positions[o] = px * im + n * nx * morph
+      positions[o + 1] = py * im + n * oneMinusE2 * ny * morph
+      positions[o + 2] = n * nz * morph
     }
+    const elev = terrain ? terrain.heightAt(longitude, latitude) : 0
+    const unitH = elev > 0 ? elev / EARTH_AXIS : 0
+    unitDisp[o] = nx * morph * unitH
+    unitDisp[o + 1] = ny * morph * unitH
+    unitDisp[o + 2] = (im + nz * morph) * unitH
   }
-  return true
+  return {
+    columns: mesh.columns,
+    indices: mesh.indices,
+    positions,
+    unitDisp,
+    exaggeration,
+    maxExaggeration,
+    blocks: buildPickingBlocks(positions, mesh.columns, mesh.rows, unitDisp, maxExaggeration),
+  }
 }
 
-// Geometry is invariant during camera motion. Rebuild only when the surface
-// changes; reject whole 8x8-cell blocks before testing their exact triangles.
-export class SurfacePicker {
-  private mesh: ReturnType<typeof createMesh>
-  private geometry: PickGeometry
-  private morph = 1
-  private terrain?: TerrainSurface
+// Include shared edges despite roundoff, especially the longitude seam.
+const pickTolerances = { pad: 1e-9, dirEps: 1e-15, detEps: 1e-10, edgeEps: 1e-9 }
 
-  constructor(mesh: ReturnType<typeof createMesh>) {
+// Geometry is invariant during camera motion. Rebuild only when the base terrain or morph
+// changes; exaggeration updates are O(1) against pre-expanded block AABBs.
+export class SurfacePicker {
+  private readonly mesh: Mesh
+  private morph: number
+  private terrain?: TerrainSurface
+  private readonly surface: { prepared: PickGeometry }
+
+  constructor(mesh: Mesh, morph = 1, terrain?: TerrainSurface) {
     this.mesh = mesh
-    this.geometry = preparePickGeometry(mesh, 1)
+    this.morph = morph
+    this.terrain = terrain
+    this.surface = { prepared: preparePickGeometry(mesh, morph, terrain) }
+  }
+
+  isSurfaceCurrent(morph: number, terrain?: TerrainSurface) {
+    return this.matchesBase(morph, terrain) && this.terrain?.exaggeration === terrain?.exaggeration
+  }
+
+  matchesBase(morph: number, terrain?: TerrainSurface) {
+    return (
+      this.morph === morph &&
+      this.terrain?.revision === terrain?.revision &&
+      this.terrain?.heightAt === terrain?.heightAt
+    )
   }
 
   setSurface(morph: number, terrain?: TerrainSurface) {
+    if (this.isSurfaceCurrent(morph, terrain)) return
     if (
-      this.morph === morph &&
-      this.terrain?.heightAt === terrain?.heightAt &&
-      this.terrain?.exaggeration === terrain?.exaggeration
-    )
+      terrain &&
+      this.matchesBase(morph, terrain) &&
+      terrain.exaggeration >= 0 &&
+      terrain.exaggeration <= this.surface.prepared.maxExaggeration
+    ) {
+      this.surface.prepared.exaggeration = terrain.exaggeration
+      this.terrain = terrain
       return
-    this.geometry = preparePickGeometry(this.mesh, morph, terrain)
+    }
+    this.surface.prepared = preparePickGeometry(this.mesh, morph, terrain)
     this.morph = morph
     this.terrain = terrain
   }
 
   pick(ndcX: number, ndcY: number, camera: Camera) {
-    return pickSurface(ndcX, ndcY, camera, this.morph, this.mesh, this.terrain, this.geometry)
+    return pickSurface(ndcX, ndcY, camera, this.morph, this.mesh, this.surface)
   }
 }
 
@@ -362,60 +380,40 @@ export function pickSurface(
   camera: Camera,
   morph: number,
   mesh: ReturnType<typeof createMesh>,
-  terrain?: TerrainSurface,
-  prepared?: PickGeometry,
+  surface?: TerrainSurface | { terrain?: TerrainSurface; prepared?: PickGeometry },
 ): Selection | null {
   const { right, up, back, eye } = cameraBasis(camera)
   const t = Math.tan(FOV / 2)
   const direction = back.map((value, i) => -value + right[i] * ndcX * t * camera.aspect + up[i] * ndcY * t) as Vec3
-  const { vertices, blocks } = prepared ?? preparePickGeometry(mesh, morph, terrain)
-  let nearest = Infinity
-  let result: Selection | null = null
-  for (const block of blocks) {
-    if (!intersectsBlock(block, eye, direction, nearest)) continue
-    for (let row = block.y; row < block.endY; row++)
-      for (let col = block.x; col < block.endX; col++)
-        for (let triangle = 0; triangle < 2; triangle++) {
-          const i = (row * mesh.columns + col) * 6 + triangle * 3
-          const ia = mesh.indices[i],
-            ib = mesh.indices[i + 1],
-            ic = mesh.indices[i + 2]
-          const a = vertices[ia],
-            edge1 = sub(vertices[ib], a),
-            edge2 = sub(vertices[ic], a)
-          const h = cross(direction, edge2),
-            det = dot(edge1, h)
-          if (Math.abs(det) < 1e-10) continue
-          // Include shared edges despite roundoff, especially the longitude seam.
-          // Otherwise a center ray can miss the near side and select the far side.
-          const s = sub(eye, a),
-            rawU = dot(s, h) / det
-          if (rawU < -1e-9 || rawU > 1 + 1e-9) continue
-          const q = cross(s, edge1),
-            rawV = dot(direction, q) / det
-          if (rawV < -1e-9 || rawU + rawV > 1 + 1e-9) continue
-          const u = Math.max(0, Math.min(1, rawU)),
-            v = Math.max(0, Math.min(1 - u, rawV))
-          const distance = dot(edge2, q) / det
-          if (distance <= 0 || distance >= nearest) continue
-          nearest = distance
-          const interpolate = (offset: number) =>
-            mesh.uv[ia * 2 + offset] * (1 - u - v) + mesh.uv[ib * 2 + offset] * u + mesh.uv[ic * 2 + offset] * v
-          const normal = (index: number): Vec3 => {
-            const lon = (mesh.uv[index * 2] - 0.5) * Math.PI * 2,
-              lat = (mesh.uv[index * 2 + 1] - 0.5) * Math.PI
-            const cos = Math.abs(lat) === Math.PI / 2 ? 0 : Math.cos(lat)
-            return [cos * Math.sin(lon), Math.sin(lat), cos * Math.cos(lon)]
-          }
-          const na = normal(ia),
-            nb = normal(ib),
-            nc = normal(ic)
-          const geodetic = na.map((value, index) => value * (1 - u - v) + nb[index] * u + nc[index] * v) as Vec3
-          result = {
-            ...geographicCoordinates([interpolate(0), interpolate(1)], geodetic, morph),
-            position: eye.map((value, index) => value + direction[index] * distance) as Vec3,
-          }
-        }
+  const ray = { eye, direction }
+  const geometry =
+    surface && 'heightAt' in surface
+      ? preparePickGeometry(mesh, morph, surface)
+      : (surface?.prepared ?? preparePickGeometry(mesh, morph, surface?.terrain))
+  const hit = { triangle: -1, u: 0, v: 0 }
+  const distance = intersectPickingGrid(geometry, ray, pickTolerances, 0, 1, hit)
+  const { triangle, u: rawU, v: rawV } = hit
+  if (triangle < 0) return null
+  const ia = mesh.indices[triangle],
+    ib = mesh.indices[triangle + 1],
+    ic = mesh.indices[triangle + 2]
+  const u = Math.max(0, Math.min(1, rawU))
+  const v = Math.max(0, Math.min(1 - u, rawV))
+  const weight = 1 - u - v
+  const interpolate = (offset: number) =>
+    mesh.uv[ia * 2 + offset] * weight + mesh.uv[ib * 2 + offset] * u + mesh.uv[ic * 2 + offset] * v
+  const normal = (index: number): Vec3 => {
+    const lon = (mesh.uv[index * 2] - 0.5) * Math.PI * 2
+    const lat = (mesh.uv[index * 2 + 1] - 0.5) * Math.PI
+    const cos = Math.abs(lat) === Math.PI / 2 ? 0 : Math.cos(lat)
+    return [cos * Math.sin(lon), Math.sin(lat), cos * Math.cos(lon)]
   }
-  return result
+  const na = normal(ia),
+    nb = normal(ib),
+    nc = normal(ic)
+  const geodetic = na.map((value, index) => value * weight + nb[index] * u + nc[index] * v) as Vec3
+  return {
+    ...geographicCoordinates([interpolate(0), interpolate(1)], geodetic, morph),
+    position: eye.map((value, index) => value + direction[index] * distance) as Vec3,
+  }
 }

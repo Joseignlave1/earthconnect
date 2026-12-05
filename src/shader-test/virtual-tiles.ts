@@ -1,50 +1,27 @@
-export type TileEntry = { packId: number; offset: number; length: number }
-
-export type PackHandle = { kind: 'blob'; blob: Blob } | { kind: 'url'; url: string }
+export type PackHandle =
+  | { kind: 'blob'; blob: Blob }
+  | { kind: 'url'; url: string; fullBlob?: Blob; fullBlobPending?: Promise<Blob> }
 
 export type TileVec3 = readonly [number, number, number]
 
 export const VIRTUAL_TILE_SIZE = 512
 export const VIRTUAL_TILE_INNER = 508
 export const VIRTUAL_TILE_GUTTER = 2
-export const VIRTUAL_TILE_MIPS = 3
-export const MAX_CONCURRENT_TILE_DECODES = 4
+export const TILE_PAGE_EMPTY = 255
 
-export function tileKey(level: number, tx: number, ty: number) {
-  return (level << 16) | (ty << 8) | tx
-}
-
-export function planetTileKey(kind: 0 | 1, level: number, tx: number, ty: number) {
-  return (kind << 20) | (level << 16) | (ty << 8) | tx
-}
-
-export function parseTilePackHeader(buffer: ArrayBuffer): { packId: number; count: number } | null {
-  if (buffer.byteLength < 16) return null
-  const head = new DataView(buffer)
-  // 'ECVT' little-endian = 0x54564345
-  if (head.getUint32(0, true) !== 0x54564345 || head.getUint32(4, true) !== 1) return null
-  const packId = head.getUint32(8, true)
-  const count = head.getUint32(12, true)
-  if (!count || count > 32768) return null
-  return { packId, count }
-}
-
-export function parseTilePackIndex(buffer: ArrayBuffer, packId: number, count: number): Map<number, TileEntry> {
-  const entries = new Map<number, TileEntry>()
-  if (buffer.byteLength < count * 12) return entries
-  const table = new DataView(buffer)
-  for (let i = 0; i < count; i++) {
-    const base = i * 12
-    const key = table.getUint32(base, true)
-    const offset = table.getUint32(base + 4, true)
-    const length = table.getUint32(base + 8, true)
-    if (length > 0) entries.set(key, { packId, offset, length })
-  }
-  return entries
-}
+const PAGE_FINEST_SLOT_OFFSET = 0
+const PAGE_FINEST_LEVEL_OFFSET = 1
+const PAGE_FALLBACK_SLOT_OFFSET = 2
+const PAGE_FALLBACK_LEVEL_OFFSET = 3
 
 export function toPackHandle(resource: Blob | string): PackHandle {
   return typeof resource === 'string' ? { kind: 'url', url: resource } : { kind: 'blob', blob: resource }
+}
+
+async function sliceHandleBlob(blob: Blob, start: number, length: number, signal: AbortSignal): Promise<ArrayBuffer> {
+  const buf = await blob.slice(start, start + length).arrayBuffer()
+  signal.throwIfAborted()
+  return buf
 }
 
 export async function readPackRange(
@@ -53,51 +30,39 @@ export async function readPackRange(
   length: number,
   signal: AbortSignal,
 ): Promise<ArrayBuffer> {
-  if (handle.kind === 'blob') {
-    const buf = await handle.blob.slice(start, start + length).arrayBuffer()
+  if (handle.kind === 'blob') return sliceHandleBlob(handle.blob, start, length, signal)
+  if (handle.fullBlob) return sliceHandleBlob(handle.fullBlob, start, length, signal)
+  if (handle.fullBlobPending) {
+    const blob = await handle.fullBlobPending
     signal.throwIfAborted()
-    return buf
+    return sliceHandleBlob(blob, start, length, signal)
   }
   const response = await fetch(handle.url, {
     signal,
     headers: { Range: `bytes=${start}-${start + length - 1}` },
   })
   if (!response.ok) throw new Error(`Tile range fetch failed (${response.status}).`)
+  // If a server ignored Range and returned the full file (HTTP 200), cache it as a Blob
+  // so subsequent range reads slice locally without re-downloading the entire pack.
+  if (response.status === 200) {
+    const pending = (handle.fullBlobPending ??= response.blob().then(
+      blob => {
+        handle.fullBlob = blob
+        handle.fullBlobPending = undefined
+        return blob
+      },
+      error => {
+        handle.fullBlobPending = undefined
+        throw error
+      },
+    ))
+    const blob = await pending
+    signal.throwIfAborted()
+    return sliceHandleBlob(blob, start, length, signal)
+  }
   const buf = await response.arrayBuffer()
   signal.throwIfAborted()
-  // If a server ignored Range and returned the full file, slice the requested window.
-  if (response.status === 200 && buf.byteLength > length) {
-    return buf.slice(start, start + length)
-  }
   return buf
-}
-
-export async function readTileWebpBlob(
-  handle: PackHandle,
-  offset: number,
-  length: number,
-  signal: AbortSignal,
-): Promise<Blob> {
-  if (handle.kind === 'blob') {
-    signal.throwIfAborted()
-    return handle.blob.slice(offset, offset + length, 'image/webp')
-  }
-  const buf = await readPackRange(handle, offset, length, signal)
-  return new Blob([buf], { type: 'image/webp' })
-}
-
-export async function loadPackIndexEntries(
-  handle: PackHandle,
-  packId: number,
-  signal: AbortSignal,
-): Promise<Map<number, TileEntry> | null> {
-  const headBuf = await readPackRange(handle, 0, 16, signal)
-  if (signal.aborted) return null
-  const header = parseTilePackHeader(headBuf)
-  if (!header) return null
-  const tableBuf = await readPackRange(handle, 16, header.count * 12, signal)
-  if (signal.aborted || tableBuf.byteLength < header.count * 12) return null
-  return parseTilePackIndex(tableBuf, packId, header.count)
 }
 
 export function createTileSampler(device: GPUDevice, label: string): GPUSampler {
@@ -112,34 +77,111 @@ export function createTileSampler(device: GPUDevice, label: string): GPUSampler 
   })
 }
 
-export function paintTilePageTable<S extends { level: number; tx: number; ty: number }>(
+type TilePagePosition = { level: number; tx: number; ty: number }
+export type TilePageRect = { x: number; y: number; width: number; height: number }
+
+function tilePageRect({ level, tx, ty }: TilePagePosition, levelCount: number): TilePageRect {
+  const span = 1 << (levelCount - 1 - level)
+  return { x: tx * span, y: ty * span, width: span, height: span }
+}
+
+function containsPageRect(outer: TilePageRect, inner: TilePageRect) {
+  return (
+    outer.x <= inner.x &&
+    outer.y <= inner.y &&
+    outer.x + outer.width >= inner.x + inner.width &&
+    outer.y + outer.height >= inner.y + inner.height
+  )
+}
+
+export function tilePageRowStride(width: number) {
+  return Math.ceil((width * 4) / 256) * 256
+}
+
+export class TilePageDirty {
+  private readonly rects: TilePageRect[] = []
+  private full = false
+
+  private readonly levelCount: number
+  private readonly halfBytes: number
+
+  constructor(levelCount: number, halfBytes: number) {
+    this.levelCount = levelCount
+    this.halfBytes = halfBytes
+  }
+
+  add(tile: TilePagePosition) {
+    if (this.full) return
+    const rect = tilePageRect(tile, this.levelCount)
+    // Aligned quadtree footprints are either disjoint or nested.
+    if (this.rects.some(existing => containsPageRect(existing, rect))) return
+    for (let i = this.rects.length - 1; i >= 0; i--) {
+      if (containsPageRect(rect, this.rects[i])) this.rects.splice(i, 1)
+    }
+    this.rects.push(rect)
+    const stagedBytes = this.rects.reduce(
+      (sum, r) => sum + tilePageRowStride(r.width) * (r.height - 1) + r.width * 4,
+      0,
+    )
+    if (this.rects.length > 32 || stagedBytes >= this.halfBytes / 4) {
+      this.full = true
+      this.rects.length = 0
+    }
+  }
+
+  regions(width: number, height: number): readonly TilePageRect[] {
+    return this.full ? [{ x: 0, y: 0, width, height }] : this.rects
+  }
+
+  clear() {
+    this.rects.length = 0
+    this.full = false
+  }
+}
+
+export function paintTilePageTable<S extends TilePagePosition>(
   data: Uint8Array,
   pageWidth: number,
   levelCount: number,
   slots: readonly (S | null)[],
   matches: (slot: S) => boolean = () => true,
+  region: TilePageRect = { x: 0, y: 0, width: pageWidth, height: data.length / (pageWidth * 4) },
 ) {
-  data.fill(255)
+  const rowBytes = pageWidth * 4
+  for (let y = region.y; y < region.y + region.height; y++) {
+    const row = y * rowBytes + region.x * 4
+    data.fill(TILE_PAGE_EMPTY, row, row + region.width * 4)
+  }
   // Paint coarser levels first so (r,g) holds finest resident tile and (b,a) holds coarser fallback.
   for (let level = 0; level < levelCount; level++) {
-    const span = 1 << (levelCount - 1 - level)
     for (let slotIndex = 0; slotIndex < slots.length; slotIndex++) {
       const slot = slots[slotIndex]
       if (!slot || slot.level !== level || !matches(slot)) continue
-      const x0 = slot.tx * span
-      const y0 = slot.ty * span
-      for (let dy = 0; dy < span; dy++) {
-        const rowOff = (y0 + dy) * pageWidth
-        for (let dx = 0; dx < span; dx++) {
-          const idx = (rowOff + x0 + dx) * 4
-          if (data[idx] < 255) {
-            data[idx + 2] = data[idx]
-            data[idx + 3] = data[idx + 1]
-          }
-          data[idx] = slotIndex
-          data[idx + 1] = level
-        }
+      const rect = clipTilePageRect(tilePageRect(slot, levelCount), region)
+      if (rect) paintTileSpan(data, rowBytes, rect, slotIndex, level)
+    }
+  }
+}
+
+function clipTilePageRect(a: TilePageRect, b: TilePageRect): TilePageRect | null {
+  const x = Math.max(a.x, b.x)
+  const y = Math.max(a.y, b.y)
+  const width = Math.min(a.x + a.width, b.x + b.width) - x
+  const height = Math.min(a.y + a.height, b.y + b.height) - y
+  return width > 0 && height > 0 ? { x, y, width, height } : null
+}
+
+function paintTileSpan(data: Uint8Array, rowBytes: number, rect: TilePageRect, slotIndex: number, level: number) {
+  for (let dy = 0; dy < rect.height; dy++) {
+    const rowOff = (rect.y + dy) * rowBytes + rect.x * 4
+    for (let dx = 0; dx < rect.width; dx++) {
+      const idx = rowOff + dx * 4
+      if (data[idx + PAGE_FINEST_SLOT_OFFSET] < TILE_PAGE_EMPTY) {
+        data[idx + PAGE_FALLBACK_SLOT_OFFSET] = data[idx + PAGE_FINEST_SLOT_OFFSET]
+        data[idx + PAGE_FALLBACK_LEVEL_OFFSET] = data[idx + PAGE_FINEST_LEVEL_OFFSET]
       }
+      data[idx + PAGE_FINEST_SLOT_OFFSET] = slotIndex
+      data[idx + PAGE_FINEST_LEVEL_OFFSET] = level
     }
   }
 }

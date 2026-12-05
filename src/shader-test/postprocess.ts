@@ -1,121 +1,8 @@
-import { joinWgsl, shaderModule } from './gpu.ts'
-import { motionBlurShader, type MotionBlurUniforms } from './motion-blur.ts'
-import bloomWgsl from './shaders/bloom.wgsl?raw'
-import colorWgsl from './shaders/color.wgsl?raw'
-import compositionWgsl from './shaders/composition.wgsl?raw'
-import coverageWgsl from './shaders/coverage.wgsl?raw'
-import cursorWgsl from './shaders/cursor.wgsl?raw'
-import equalEarthWgsl from './shaders/equal-earth.wgsl?raw'
-import fullscreenWgsl from './shaders/fullscreen.wgsl?raw'
-import loupeWgsl from './shaders/loupe.wgsl?raw'
-import postUniformsWgsl from './shaders/post-uniforms.wgsl?raw'
-import presentationWgsl from './shaders/presentation.wgsl?raw'
-import reticleWgsl from './shaders/reticle.wgsl?raw'
-
-const bloomShader = joinWgsl(fullscreenWgsl, bloomWgsl)
-const compositionShader = joinWgsl(fullscreenWgsl, postUniformsWgsl, colorWgsl, coverageWgsl, compositionWgsl)
-const presentationShader = joinWgsl(
-  fullscreenWgsl,
-  postUniformsWgsl,
-  colorWgsl,
-  equalEarthWgsl,
-  reticleWgsl,
-  presentationWgsl,
-)
-const loupeShader = joinWgsl(colorWgsl, loupeWgsl)
-
-type PostPipelines = {
-  bloom: GPURenderPipeline
-  composition: GPURenderPipeline
-  presentation: GPURenderPipeline
-  cursor: GPURenderPipeline
-  loupe: GPURenderPipeline
-  motion?: GPURenderPipeline
-  staticResolve?: GPURenderPipeline
-}
-
-const postPipelines = new WeakMap<GPUDevice, Map<string, Promise<PostPipelines>>>()
-
-function getPostPipelines(device: GPUDevice, format: GPUTextureFormat, reverseDepth: boolean): Promise<PostPipelines> {
-  let byKey = postPipelines.get(device)
-  if (!byKey) {
-    byKey = new Map()
-    postPipelines.set(device, byKey)
-  }
-  const key = `${format}:${reverseDepth}`
-  let pending = byKey.get(key)
-  if (!pending) {
-    pending = (async () => {
-      const [bloom, composition, presentation, cursor, loupe, motion] = await Promise.all([
-        shaderModule(device, 'Bloom WGSL', bloomShader),
-        shaderModule(device, 'Composition WGSL', compositionShader),
-        shaderModule(device, 'Presentation WGSL', presentationShader),
-        shaderModule(device, 'Cursor WGSL', cursorWgsl),
-        shaderModule(device, 'Optical loupe WGSL', loupeShader),
-        reverseDepth ? shaderModule(device, 'Camera motion blur WGSL', motionBlurShader) : undefined,
-      ])
-      const vertex = (module: GPUShaderModule, entryPoint = 'screenVertex') => ({ module, entryPoint })
-      const alphaBlend: GPUBlendState = {
-        color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
-        alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-      }
-      const [bp, cp, pp, sp, lp, mp, srp] = await Promise.all([
-        device.createRenderPipelineAsync({
-          label: 'HDR bloom',
-          layout: 'auto',
-          vertex: vertex(bloom),
-          fragment: { module: bloom, entryPoint: 'bloomFragment', targets: [{ format: 'rgba16float' }] },
-        }),
-        device.createRenderPipelineAsync({
-          label: 'Cached tone map and coverage',
-          layout: 'auto',
-          vertex: vertex(composition),
-          fragment: { module: composition, entryPoint: 'compositeFragment', targets: [{ format }] },
-        }),
-        device.createRenderPipelineAsync({
-          label: 'Cached image and surface markers',
-          layout: 'auto',
-          vertex: vertex(presentation),
-          fragment: { module: presentation, entryPoint: 'presentFragment', targets: [{ format }] },
-        }),
-        device.createRenderPipelineAsync({
-          label: 'Space cursor',
-          layout: 'auto',
-          vertex: vertex(cursor, 'cursorVertex'),
-          fragment: { module: cursor, entryPoint: 'cursorFragment', targets: [{ format, blend: alphaBlend }] },
-        }),
-        device.createRenderPipelineAsync({
-          label: 'Optical loupe',
-          layout: 'auto',
-          vertex: vertex(loupe, 'loupeVertex'),
-          fragment: { module: loupe, entryPoint: 'loupeFragment', targets: [{ format, blend: alphaBlend }] },
-        }),
-        motion
-          ? device.createRenderPipelineAsync({
-              label: 'Depth-aware camera motion blur',
-              layout: 'auto',
-              vertex: vertex(motion),
-              fragment: { module: motion, entryPoint: 'blurFragment', targets: [{ format: 'rgba16float' }] },
-            })
-          : undefined,
-        motion
-          ? device.createRenderPipelineAsync({
-              label: 'Per-sample static marker and orbit resolve',
-              layout: 'auto',
-              vertex: vertex(motion),
-              fragment: { module: motion, entryPoint: 'staticResolveFragment', targets: [{ format: 'rgba16float' }] },
-            })
-          : undefined,
-      ])
-      return { bloom: bp, composition: cp, presentation: pp, cursor: sp, loupe: lp, motion: mp, staticResolve: srp }
-    })()
-    byKey.set(key, pending)
-    void pending.catch(() => {
-      if (byKey!.get(key) === pending) byKey!.delete(key)
-    })
-  }
-  return pending
-}
+import type { OrbitCoverage } from '../workspace/solarOrbits.ts'
+import type { MotionBlurUniforms } from './motion-blur.ts'
+import { getPostPipelines, type PostPipelines } from './postPipelines.ts'
+import { PostTargets, type ReadyTargets, type RenderBank, type SceneBindings } from './postTargets.ts'
+import { packSelectedMarkers, PostUniforms, selectedMarkerStorage } from './postUniforms.ts'
 
 export const LOUPE_TEXTURE_SIZE = 320
 export type LoupeOverlay = {
@@ -128,159 +15,113 @@ export type LoupeOverlay = {
   zoom: number
   selected?: [number, number] | null
 }
+export type MarkerUniform = {
+  u: number
+  v: number
+  opacity: number
+  unitsPerPixel: number
+}
+export type PostMarkers = {
+  hover: MarkerUniform
+  earthMorph: number
+  selEarth: MarkerUniform
+  selMoon: MarkerUniform
+  selMars: MarkerUniform
+}
 export type TileRect = { x: number; y: number; width: number; height: number; index: number; count: number }
 export type PrepareOrbits = (
   encoder: GPUCommandEncoder,
   depthView: GPUTextureView,
   width: number,
   height: number,
-) => GPUTextureView | null
-export type CompositeOrbits = (
-  encoder: GPUCommandEncoder,
-  multisampleView: GPUTextureView,
-  sceneView: GPUTextureView,
-) => void
+) => OrbitCoverage | null
 export type PostMotionAtmospheres = (
   encoder: GPUCommandEncoder,
-  multisampleView: GPUTextureView,
-  sceneView: GPUTextureView,
-  motionView: GPUTextureView | null,
+  targetView: GPUTextureView,
   depthView: GPUTextureView,
 ) => void
+export type PostSceneEffect = (
+  encoder: GPUCommandEncoder,
+  sceneView: GPUTextureView,
+  width: number,
+  height: number,
+) => GPUTextureView | null | void
 export type Presentation = {
   hdr: boolean
   exposure: number
   glow: number
   ratio: number
-  dataBoundary: boolean
   cursor: [number, number] | null
   hoverScreen?: [number, number] | null
   hoverBody: number
-  markers: number[]
+  markers: PostMarkers
   loupe?: LoupeOverlay | null
   motion?: MotionBlurUniforms
   lowRes?: boolean
   tile?: TileRect
   prepareOrbits?: PrepareOrbits
-  compositeOrbits?: CompositeOrbits
   postMotionAtmospheres?: PostMotionAtmospheres
+  postScene?: PostSceneEffect
+  directCompose?: boolean
 }
 
-type PostUniformValues = {
-  hoverScreen: [number, number] | null
-  hdr: boolean
-  exposure: number
-  glow: number
-  ratio: number
-  dataBoundary: boolean
-  displayOnlyHover: boolean
-  hoverBody: number
-  outWidth: number
-  outHeight: number
-  markers: readonly number[]
-  bakedMode: 0 | 1 | 2
-  hasOrbits: boolean
-  bakeMarkers: boolean
-}
+const transparentClear = [0, 0, 0, 0]
+const hdrClear = [0.018 / 12.92, 0.026 / 12.92, 0.039 / 12.92, 1]
+const sdrClear = [0.018, 0.026, 0.039, 1]
+const backdropClear = [0, 0, 0, 1]
+const geographyClear = [0, 0, -1, 0]
+const bloomLabels = ['Bloom pass 0', 'Bloom pass 1', 'Bloom pass 2']
 
-function packPostUniforms(out: Float32Array, v: PostUniformValues) {
-  // hoverScreen: (cursorX, cursorY, hasHoverScreen, hdr)
-  out[0] = v.hoverScreen ? v.hoverScreen[0] : 0
-  out[1] = v.hoverScreen ? v.hoverScreen[1] : 0
-  out[2] = Number(Boolean(v.hoverScreen))
-  out[3] = Number(v.hdr)
-  // effects: (exposure, bloomGlow, pixelRatio, showDataBoundary)
-  out[4] = v.exposure
-  out[5] = v.hdr ? v.glow : 0
-  out[6] = v.ratio
-  out[7] = Number(v.dataBoundary)
-  // viewport: (displayOnlyHover, hoverBody, outWidth, outHeight)
-  out[8] = Number(v.displayOnlyHover)
-  out[9] = v.hoverBody
-  out[10] = v.outWidth
-  out[11] = v.outHeight
-  // hover (12..15), state (16..19), selEarth (20..23), selMoon (24..27), selMars (28..31)
-  out.set(v.markers, 12)
-  out[17] = v.bakedMode
-  out[18] = Number(v.hasOrbits)
-  out[19] = Number(v.bakeMarkers)
-}
+// WebGPU consumes pass descriptors synchronously, so the next pass can reuse their attachments.
+class PostPasses {
+  readonly color: GPURenderPassColorAttachment
+  readonly depth: GPURenderPassDepthStencilAttachment
+  private readonly surfacePass: GPURenderPassDescriptor
+  private readonly fullscreenPass: GPURenderPassDescriptor
+  private readonly fullscreenColor: GPURenderPassColorAttachment
 
-type RenderBank = {
-  label: string
-  width: number
-  height: number
-  scene: GPUTexture
-  sceneView: GPUTextureView
-  multisample: GPUTexture
-  multisampleView: GPUTextureView
-  depth: GPUTexture
-  depthOnlyView: GPUTextureView
-  geography: GPUTexture
-  geographyView: GPUTextureView
-  annotationDepth: GPUTexture
-  stableCoverage: GPUTexture | null
-  coverageMsaa: GPUTexture | null
-  boundCoverage: GPUTexture
-  coverageValid: boolean
-  annotationsValid: boolean
-  annotationsUpdated: boolean
-  bloomValid: boolean
-  hasMultisample: boolean
-  lastOrbitView: GPUTextureView | null
-  bloom: GPUTexture[]
-  bloomGroups: GPUBindGroup[]
-  compositionGroup: GPUBindGroup
-  presentationGroup: GPUBindGroup
-  staticResolveGroup?: GPUBindGroup
-  staticResolveOrbitView?: GPUTextureView
-  motionTarget?: GPUTexture
-  motionTargetView?: GPUTextureView
-  motionGroup?: GPUBindGroup
-  motionOrbitView?: GPUTextureView
-  motionBloomGroup?: GPUBindGroup
-  motionCompositionGroup?: GPUBindGroup
+  constructor(unusedView: GPUTextureView, reverseDepth: boolean) {
+    this.color = { view: unusedView, loadOp: 'clear', storeOp: 'store' }
+    this.depth = {
+      view: unusedView,
+      depthClearValue: reverseDepth ? 0 : 1,
+      depthLoadOp: 'clear',
+      depthStoreOp: 'store',
+    }
+    this.surfacePass = { colorAttachments: [this.color], depthStencilAttachment: this.depth }
+    this.fullscreenColor = { view: unusedView, loadOp: 'clear', storeOp: 'store' }
+    this.fullscreenPass = { colorAttachments: [this.fullscreenColor] }
+  }
+
+  beginSurface(encoder: GPUCommandEncoder, label: string) {
+    this.surfacePass.label = label
+    return encoder.beginRenderPass(this.surfacePass)
+  }
+
+  beginFullscreen(encoder: GPUCommandEncoder, label: string, view: GPUTextureView) {
+    this.fullscreenPass.label = label
+    this.fullscreenColor.view = view
+    return encoder.beginRenderPass(this.fullscreenPass)
+  }
+
+  reset(unusedView: GPUTextureView) {
+    this.fullscreenColor.view = this.color.view = this.depth.view = unusedView
+    this.color.resolveTarget = undefined
+  }
 }
 
 export class PostProcess {
-  private readonly emptyCoverage: GPUTexture
-  private readonly emptyOrbitMsaa: GPUTexture
-  private readonly emptyOrbitMsaaView: GPUTextureView
-  private high!: RenderBank
-  private low: RenderBank | null = null
-  private activeBank!: RenderBank
-  private display!: GPUTexture
+  private readonly targets: PostTargets
+  private readonly uniforms: PostUniforms
+  private readonly passes: PostPasses
+  private readonly lastStaticMarkers = selectedMarkerStorage()
+  private readonly selectedMarkerScratch = selectedMarkerStorage()
+  private pipelines?: PostPipelines
   private displayValid = false
-  private baseWidth = 0
-  private baseHeight = 0
-  private outWidth = 0
-  private outHeight = 0
-  private key = ''
   private displayedMotion = false
+  private displayedStaticResolve = false
   private bakedStaticMarkers = false
-  private lastStaticMarkers = new Float32Array(12)
-  private motionPipeline?: GPURenderPipeline
-  private staticResolvePipeline?: GPURenderPipeline
-  private motionUniform?: GPUBuffer
-  private bloomPipeline!: GPURenderPipeline
-  private compositionPipeline!: GPURenderPipeline
-  private presentationPipeline!: GPURenderPipeline
-  private cursorPipeline!: GPURenderPipeline
-  private loupePipeline!: GPURenderPipeline
-  private loupeScene?: GPUTexture
-  private loupeMultisample?: GPUTexture
-  private loupeDepth?: GPUTexture
-  private loupeUniform: GPUBuffer
-  private loupeGroup?: GPUBindGroup
-  private bloomUniforms: GPUBuffer[]
-  private compositeUniform: GPUBuffer
-  private cursorUniform: GPUBuffer
-  private bloomScratch = new Float32Array(4)
-  private compositeScratch = new Float32Array(32)
-  private cursorScratch = new Float32Array(8)
-  private loupeScratch = new Float32Array(16)
-  private sampler: GPUSampler
-  private cursorGroup!: GPUBindGroup
+  private cursorGroup?: GPUBindGroup
 
   constructor(
     private device: GPUDevice,
@@ -288,456 +129,178 @@ export class PostProcess {
     private transparent: boolean,
     private reverseDepth = false,
   ) {
-    this.sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' })
-    this.emptyCoverage = device.createTexture({
-      label: 'Unused coverage binding',
-      size: [1, 1],
-      format: 'rg8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING,
-    })
-    this.emptyOrbitMsaa = device.createTexture({
-      label: 'Unused 4x MSAA orbit binding',
-      size: [1, 1],
-      format: 'rgba16float',
-      sampleCount: 4,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-    })
-    this.emptyOrbitMsaaView = this.emptyOrbitMsaa.createView()
-    const uniform = (label: string, size: number) =>
-      device.createBuffer({ label, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
-    this.bloomUniforms = [0, 1, 2].map(i => uniform(`Bloom parameters ${i}`, 16))
-    this.compositeUniform = uniform('Display parameters', 128)
-    this.cursorUniform = uniform('Space cursor parameters', 32)
-    this.loupeUniform = uniform('Optical loupe parameters', 64)
+    this.uniforms = new PostUniforms(device)
+    this.targets = new PostTargets(device, format, reverseDepth, this.uniforms)
+    this.passes = new PostPasses(this.targets.emptyOrbit.view, reverseDepth)
   }
 
   async initialize() {
-    const device = this.device
-    const { bloom, composition, presentation, cursor, loupe, motion, staticResolve } = await getPostPipelines(
-      device,
-      this.format,
-      this.reverseDepth,
-    )
-    this.motionPipeline = motion
-    this.staticResolvePipeline = staticResolve
-    if (motion)
-      this.motionUniform = device.createBuffer({
-        label: 'Camera motion parameters',
-        size: 96,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      })
-    this.bloomPipeline = bloom
-    this.compositionPipeline = composition
-    this.presentationPipeline = presentation
-    this.cursorPipeline = cursor
-    this.loupePipeline = loupe
-    this.cursorGroup = device.createBindGroup({
-      layout: cursor.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: { buffer: this.cursorUniform } }],
-    })
+    this.pipelines = await getPostPipelines(this.device, this.format, this.reverseDepth)
   }
 
-  private target(
-    label: string,
-    width: number,
-    height: number,
-    format: GPUTextureFormat = 'rgba16float',
-    sampleCount = 1,
-    sampled = sampleCount === 1,
-  ) {
-    const usage =
-      GPUTextureUsage.RENDER_ATTACHMENT |
-      (sampled ? GPUTextureUsage.TEXTURE_BINDING : 0) |
-      (sampleCount === 1 ? GPUTextureUsage.COPY_SRC : 0)
-    return this.device.createTexture({ label, size: [width, height], format, sampleCount, usage })
+  private requirePipelines() {
+    if (!this.pipelines) throw new Error('Postprocess pipelines have not been initialized')
+    return this.pipelines
   }
 
-  private createBank(label: string, width: number, height: number): RenderBank {
-    const scene = this.target(`${label} HDR scene`, width, height)
-    const sceneView = scene.createView()
-    const multisample = this.target(`${label} 4x MSAA HDR scene`, width, height, 'rgba16float', 4, true)
-    const multisampleView = multisample.createView()
-    const depthFormat = this.reverseDepth ? 'depth32float' : 'depth24plus'
-    const depth = this.target(
-      `${label} 4x MSAA surface depth`,
-      width,
-      height,
-      depthFormat,
-      4,
-      Boolean(this.motionPipeline),
-    )
-    const depthOnlyView = depth.createView({ aspect: 'depth-only' })
-    const geography = this.target(`${label} 4x MSAA Geographic coordinates`, width, height, 'rgba16float', 4, true)
-    const geographyView = geography.createView()
-    const annotationDepth = this.target(`${label} 4x MSAA Annotation depth`, width, height, depthFormat, 4, false)
-    const scale = Math.min(0.5, 1024 / Math.max(width, height))
-    const bloom = [0, 1].map(i =>
-      this.target(`${label} Bloom ${i}`, Math.max(1, Math.ceil(width * scale)), Math.max(1, Math.ceil(height * scale))),
-    )
-    const bloomGroups = [scene, bloom[0], bloom[1]].map((texture, i) =>
-      this.device.createBindGroup({
-        layout: this.bloomPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.bloomUniforms[i] } },
-          { binding: 1, resource: texture.createView() },
-          { binding: 2, resource: this.sampler },
-        ],
-      }),
-    )
-    const compositionGroup = this.compositionBinding(scene, bloom[0], this.emptyCoverage)
-    const presentationGroup = this.device.createBindGroup({
-      layout: this.presentationPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.compositeUniform } },
-        { binding: 1, resource: this.display.createView() },
-        { binding: 2, resource: this.sampler },
-        { binding: 3, resource: geographyView },
-        { binding: 4, resource: multisampleView },
-        { binding: 5, resource: bloom[0].createView() },
-      ],
-    })
-    return {
-      label,
-      width,
-      height,
-      scene,
-      sceneView,
-      multisample,
-      multisampleView,
-      depth,
-      depthOnlyView,
-      geography,
-      geographyView,
-      annotationDepth,
-      stableCoverage: null,
-      coverageMsaa: null,
-      boundCoverage: this.emptyCoverage,
-      coverageValid: false,
-      annotationsValid: false,
-      annotationsUpdated: false,
-      bloomValid: false,
-      hasMultisample: false,
-      lastOrbitView: null,
-      bloom,
-      bloomGroups,
-      compositionGroup,
-      presentationGroup,
-    }
+  configure(width: number, height: number, outWidth: number, outHeight: number, ratio: number) {
+    if (!this.targets.configure(width, height, outWidth, outHeight, ratio, this.requirePipelines())) return false
+    this.resetDisplay()
+    return true
   }
 
-  private destroyBank(bank: RenderBank | null | undefined) {
-    if (!bank) return
-    bank.scene.destroy()
-    bank.multisample.destroy()
-    bank.depth.destroy()
-    bank.geography.destroy()
-    bank.annotationDepth.destroy()
-    bank.stableCoverage?.destroy()
-    bank.coverageMsaa?.destroy()
-    bank.bloom.forEach(texture => texture.destroy())
-    bank.motionTarget?.destroy()
-  }
-
-  private ensureLowBank(): RenderBank {
-    if (this.baseWidth === this.outWidth && this.baseHeight === this.outHeight) return this.high
-    return (this.low ??= this.createBank('Motion', this.baseWidth, this.baseHeight))
-  }
-
-  get hasCurrentCoverage() {
-    return this.activeBank.coverageValid
-  }
   get isLowResActive() {
-    return this.activeBank === this.low
+    const ready = this.targets.current
+    return ready !== null && ready.active === ready.low
   }
   get hasValidDisplay() {
     return this.displayValid
   }
   hasAnnotations(lowRes = false) {
-    return (lowRes ? this.low?.annotationsValid : this.high?.annotationsValid) ?? false
+    const ready = this.targets.current
+    return (lowRes ? ready?.low?.annotationsValid : ready?.high.annotationsValid) ?? false
   }
 
-  private compositionBinding(source: GPUTexture, bloom: GPUTexture, coverage: GPUTexture) {
-    return this.device.createBindGroup({
-      layout: this.compositionPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.compositeUniform } },
-        { binding: 1, resource: source.createView() },
-        { binding: 2, resource: this.sampler },
-        { binding: 3, resource: bloom.createView() },
-        { binding: 4, resource: coverage.createView() },
-      ],
-    })
+  invalidateAnnotations() {
+    const ready = this.targets.current
+    if (!ready) return
+    ready.high.annotationsValid = false
+    if (ready.low) ready.low.annotationsValid = false
   }
 
-  private bindComposition(bank: RenderBank, coverage: GPUTexture) {
-    bank.boundCoverage = coverage
-    bank.compositionGroup = this.compositionBinding(bank.scene, bank.bloom[0], coverage)
-    bank.motionCompositionGroup =
-      bank.motionTarget && this.compositionBinding(bank.motionTarget, bank.bloom[0], coverage)
+  annotationBankIsLowRes(lowRes: boolean, tile: TileRect | undefined) {
+    return tile && tile.index < tile.count - 1 ? this.isLowResActive : lowRes
+  }
+  get hasValidHeroBackdrop() {
+    return this.targets.current?.high.backdropValid ?? false
   }
 
-  private encodeStaticResolve(encoder: GPUCommandEncoder, bank: RenderBank, orbitView: GPUTextureView | null) {
-    if (!this.staticResolvePipeline) return false
-    const boundOrbit = orbitView ?? this.emptyOrbitMsaaView
-    if (!bank.staticResolveGroup || bank.staticResolveOrbitView !== boundOrbit) {
-      bank.staticResolveGroup = this.device.createBindGroup({
-        layout: this.staticResolvePipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 1, resource: bank.multisampleView },
-          { binding: 2, resource: bank.depthOnlyView },
-          { binding: 3, resource: { buffer: this.compositeUniform } },
-          { binding: 4, resource: bank.geographyView },
-          { binding: 5, resource: boundOrbit },
-        ],
-      })
-      bank.staticResolveOrbitView = boundOrbit
-    }
-    const pass = encoder.beginRenderPass({
-      label: 'Per-sample static marker and orbit resolve',
-      colorAttachments: [{ view: bank.sceneView, loadOp: 'clear', storeOp: 'store' }],
-    })
-    pass.setPipeline(this.staticResolvePipeline)
-    pass.setBindGroup(0, bank.staticResolveGroup)
-    pass.draw(3)
-    pass.end()
-    return true
+  beginAnnotations(encoder: GPUCommandEncoder, lowRes = false) {
+    const ready = this.targets.requireReady()
+    const bank = this.targets.surfaceBank(ready, lowRes)
+    const annotations = this.targets.ensureAnnotations(ready, bank)
+    const { color, depth } = this.passes
+    color.view = annotations.geography.view
+    color.resolveTarget = undefined
+    color.clearValue = geographyClear
+    color.loadOp = 'clear'
+    color.storeOp = 'store'
+    depth.view = annotations.depth.view
+    depth.depthLoadOp = 'clear'
+    depth.depthStoreOp = 'discard'
+    return this.passes.beginSurface(encoder, 'Geographic annotations')
   }
 
-  private encodeMotion(
-    encoder: GPUCommandEncoder,
-    bank: RenderBank,
-    motion: MotionBlurUniforms | undefined,
-    orbitView: GPUTextureView | null,
-  ) {
-    if (!motion || !this.motionPipeline || !this.motionUniform) return false
-    if (!bank.motionTarget) {
-      bank.motionTarget = this.target(`${bank.label} Motion-filtered HDR scene`, bank.width, bank.height)
-      bank.motionTargetView = bank.motionTarget.createView()
-      bank.motionBloomGroup = this.device.createBindGroup({
-        layout: this.bloomPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.bloomUniforms[0] } },
-          { binding: 1, resource: bank.motionTargetView },
-          { binding: 2, resource: this.sampler },
-        ],
-      })
-      bank.motionCompositionGroup = this.compositionBinding(bank.motionTarget, bank.bloom[0], bank.boundCoverage)
-    }
-    const boundOrbit = orbitView ?? this.emptyOrbitMsaaView
-    if (!bank.motionGroup || bank.motionOrbitView !== boundOrbit) {
-      bank.motionGroup = this.device.createBindGroup({
-        layout: this.motionPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.motionUniform } },
-          { binding: 1, resource: bank.multisampleView },
-          { binding: 2, resource: bank.depthOnlyView },
-          { binding: 3, resource: { buffer: this.compositeUniform } },
-          { binding: 4, resource: bank.geographyView },
-          { binding: 5, resource: boundOrbit },
-          { binding: 6, resource: bank.sceneView },
-        ],
-      })
-      bank.motionOrbitView = boundOrbit
-    }
-    this.device.queue.writeBuffer(this.motionUniform, 0, motion)
-    const pass = encoder.beginRenderPass({
-      label: 'Camera motion blur',
-      colorAttachments: [{ view: bank.motionTargetView!, loadOp: 'clear', storeOp: 'store' }],
-    })
-    pass.setPipeline(this.motionPipeline)
-    pass.setBindGroup(0, bank.motionGroup)
-    pass.draw(3)
-    pass.end()
-    return true
-  }
-
-  configure(width: number, height: number, outWidth: number, outHeight: number, ratio: number) {
-    const key = `${width},${height},${outWidth},${outHeight},${ratio}`
-    if (key === this.key) return false
-    this.releaseTargets()
-    this.baseWidth = width
-    this.baseHeight = height
-    this.outWidth = outWidth
-    this.outHeight = outHeight
-    this.display = this.target('Cached display image', outWidth, outHeight, this.format)
-    this.displayValid = false
-    this.high = this.createBank('Native', outWidth, outHeight)
-    this.activeBank = this.high
-    this.key = key
-    return true
-  }
-
-  beginAnnotations(encoder: GPUCommandEncoder, includeCoverage: boolean, lowRes = false) {
-    const bank = lowRes ? this.ensureLowBank() : this.high
-    const colorAttachments: GPURenderPassColorAttachment[] = [
-      { view: bank.geographyView, clearValue: [0, 0, -1, 0], loadOp: 'clear', storeOp: 'store' },
-    ]
-    if (includeCoverage) {
-      if (!bank.stableCoverage) {
-        bank.stableCoverage = this.target(`${bank.label} Score coverage`, bank.width, bank.height, 'rg8unorm')
-        bank.coverageMsaa = this.target(
-          `${bank.label} 4x MSAA Score coverage`,
-          bank.width,
-          bank.height,
-          'rg8unorm',
-          4,
-          false,
-        )
-      }
-      if (bank.boundCoverage !== bank.stableCoverage) this.bindComposition(bank, bank.stableCoverage)
-      colorAttachments.push({
-        view: bank.coverageMsaa!.createView(),
-        resolveTarget: bank.stableCoverage.createView(),
-        clearValue: [0, 0, 0, 0],
-        loadOp: 'clear',
-        storeOp: 'discard',
-      })
-    } else if (bank.boundCoverage !== this.emptyCoverage) {
-      this.bindComposition(bank, this.emptyCoverage)
-    }
-    bank.coverageValid = includeCoverage
+  recordAnnotations(lowRes: boolean) {
+    const bank = this.targets.surfaceBank(this.targets.requireReady(), lowRes)
     bank.annotationsValid = true
     bank.annotationsUpdated = true
-    return encoder.beginRenderPass({
-      label: 'Geographic annotations',
-      colorAttachments,
-      depthStencilAttachment: {
-        view: bank.annotationDepth.createView(),
-        depthClearValue: this.reverseDepth ? 0 : 1,
-        depthLoadOp: 'clear',
-        depthStoreOp: 'discard',
-      },
-    })
   }
 
   beginLoupe(encoder: GPUCommandEncoder, hdr: boolean) {
-    if (!this.loupeScene) {
-      const size = LOUPE_TEXTURE_SIZE
-      const depthFormat = this.reverseDepth ? 'depth32float' : 'depth24plus'
-      this.loupeScene = this.target('Optical loupe HDR scene', size, size)
-      this.loupeMultisample = this.target('Optical loupe 4x MSAA HDR', size, size, 'rgba16float', 4)
-      this.loupeDepth = this.target('Optical loupe depth', size, size, depthFormat, 4, false)
-      this.loupeGroup = this.device.createBindGroup({
-        layout: this.loupePipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.loupeUniform } },
-          { binding: 1, resource: this.loupeScene.createView() },
-          { binding: 2, resource: this.sampler },
-        ],
-      })
+    const loupe = this.targets.ensureLoupe(this.requirePipelines(), LOUPE_TEXTURE_SIZE)
+    const { color, depth } = this.passes
+    color.view = loupe.multisample.view
+    color.resolveTarget = loupe.scene.view
+    color.clearValue = hdr ? hdrClear : sdrClear
+    color.loadOp = 'clear'
+    color.storeOp = 'discard'
+    depth.view = loupe.depth.view
+    depth.depthLoadOp = 'clear'
+    depth.depthStoreOp = 'discard'
+    return this.passes.beginSurface(encoder, 'Optical loupe mini-pass')
+  }
+
+  /**
+   * Single-pass 4x MSAA hero render when the camera is actively moving (scrolling):
+   * draws planets, atmospheres, and overlays together and discards MSAA color + depth
+   * right after resolving to HDR `scene`, avoiding a 2-pass MSAA RAM round-trip.
+   */
+  beginHeroDirect(encoder: GPUCommandEncoder, hdr: boolean) {
+    const { high: bank } = this.targets.requireReady()
+    bank.backdropValid = false
+    bank.needsStaticAtmosphere = false
+    const { color, depth } = this.passes
+    color.view = bank.multisample.view
+    color.resolveTarget = bank.scene.view
+    color.clearValue = hdr ? hdrClear : sdrClear
+    color.loadOp = 'clear'
+    color.storeOp = 'discard'
+    depth.view = bank.depth.view
+    depth.depthLoadOp = 'clear'
+    depth.depthStoreOp = 'discard'
+    return this.passes.beginSurface(encoder, '4x MSAA Hero scene')
+  }
+
+  /**
+   * Render the slow-changing hero planet backdrop (Mars, Earth, Moon, Sky, Atmospheres) into
+   * 4x MSAA, resolving to a cached 1x HDR backdrop while preserving 4x MSAA color + depth
+   * for the immediately following live overlay pass.
+   */
+  beginHeroBackdrop(encoder: GPUCommandEncoder, hdr: boolean) {
+    const { high: bank, pipelines } = this.targets.requireReady()
+    const backdrop = this.targets.ensureBackdrop(bank, pipelines.backdropBlit)
+    bank.backdropValid = Boolean(backdrop)
+    bank.needsStaticAtmosphere = false
+    const { color, depth } = this.passes
+    color.view = bank.multisample.view
+    color.resolveTarget = backdrop?.view
+    color.clearValue = hdr ? hdrClear : sdrClear
+    color.loadOp = 'clear'
+    color.storeOp = 'store'
+    depth.view = bank.depth.view
+    depth.depthLoadOp = 'clear'
+    depth.depthStoreOp = 'store'
+    return this.passes.beginSurface(encoder, '4x MSAA Earth surface')
+  }
+
+  /**
+   * Draw live 60 FPS hero overlays (Bridge arc + Stardust Title/CTA) onto the 4x MSAA target
+   * while reusing the exact 4x MSAA planet depth buffer. When `fromCache` is true, blits the
+   * cached HDR backdrop in 1 fullscreen triangle instead of re-rendering all planets.
+   */
+  beginHeroOverlay(encoder: GPUCommandEncoder, fromCache: boolean) {
+    const { high: bank, pipelines } = this.targets.requireReady()
+    const { color, depth } = this.passes
+    color.view = bank.multisample.view
+    color.resolveTarget = bank.scene.view
+    color.clearValue = backdropClear
+    color.loadOp = fromCache ? 'clear' : 'load'
+    color.storeOp = 'discard'
+    depth.view = bank.depth.view
+    depth.depthLoadOp = 'load'
+    depth.depthStoreOp = 'store'
+    const pass = this.passes.beginSurface(
+      encoder,
+      fromCache ? 'Hero cached backdrop and overlays' : 'Hero live overlays',
+    )
+    if (fromCache && pipelines.backdropBlit && bank.backdrop) {
+      pass.setPipeline(pipelines.backdropBlit)
+      pass.setBindGroup(0, bank.backdrop.group)
+      pass.draw(3)
     }
-    return encoder.beginRenderPass({
-      label: 'Optical loupe mini-pass',
-      colorAttachments: [
-        {
-          view: this.loupeMultisample!.createView(),
-          resolveTarget: this.loupeScene.createView(),
-          clearValue: hdr ? [0.018 / 12.92, 0.026 / 12.92, 0.039 / 12.92, 1] : [0.018, 0.026, 0.039, 1],
-          loadOp: 'clear',
-          storeOp: 'discard',
-        },
-      ],
-      depthStencilAttachment: {
-        view: this.loupeDepth!.createView(),
-        depthClearValue: this.reverseDepth ? 0 : 1,
-        depthLoadOp: 'clear',
-        depthStoreOp: 'discard',
-      },
-    })
-  }
-
-  get geography() {
-    return this.activeBank.geography
-  }
-  get multisampleView() {
-    return this.activeBank.multisampleView
-  }
-  get sceneView() {
-    return this.activeBank.sceneView
-  }
-  get depthView() {
-    return this.activeBank.depthOnlyView
-  }
-
-  begin(
-    encoder: GPUCommandEncoder,
-    hdr: boolean,
-    storeDepth = false,
-    keepMultisample = false,
-    lowRes = false,
-    tile?: TileRect,
-  ) {
-    const bank = lowRes ? this.ensureLowBank() : this.high
-    if (lowRes && bank !== this.high) this.high.annotationsValid = false
-    const firstTile = !tile || tile.index === 0
-    const lastTile = !tile || tile.index === tile.count - 1
-    const keepDepth = storeDepth || !lastTile || Boolean(this.staticResolvePipeline)
-    bank.hasMultisample = keepMultisample || Boolean(this.staticResolvePipeline)
-    const pass = encoder.beginRenderPass({
-      label: '4x MSAA Earth surface',
-      colorAttachments: [
-        {
-          view: bank.multisampleView,
-          resolveTarget: lastTile ? bank.sceneView : undefined,
-          clearValue: this.transparent
-            ? [0, 0, 0, 0]
-            : hdr
-              ? [0.018 / 12.92, 0.026 / 12.92, 0.039 / 12.92, 1]
-              : [0.018, 0.026, 0.039, 1],
-          loadOp: firstTile ? 'clear' : 'load',
-          storeOp: 'store',
-        },
-      ],
-      depthStencilAttachment: {
-        view: bank.depthOnlyView,
-        depthClearValue: this.reverseDepth ? 0 : 1,
-        depthLoadOp: firstTile ? 'clear' : 'load',
-        depthStoreOp: keepDepth ? 'store' : 'discard',
-      },
-    })
-    if (tile) pass.setScissorRect(tile.x, tile.y, tile.width, tile.height)
     return pass
   }
 
-  private drawOverlay(pass: GPURenderPassEncoder, p: Presentation) {
-    if (p.loupe && this.loupeGroup) {
-      const sel = p.loupe.selected
-      const l = this.loupeScratch
-      l[0] = p.loupe.x
-      l[1] = p.loupe.y
-      l[2] = p.loupe.radiusCss
-      l[3] = p.ratio
-      l[4] = this.outWidth
-      l[5] = this.outHeight
-      l[6] = p.exposure
-      l[7] = Number(p.hdr)
-      l[8] = p.loupe.aimX
-      l[9] = p.loupe.aimY
-      l[10] = Number(p.loupe.locked)
-      l[11] = p.loupe.zoom
-      l[12] = sel ? sel[0] : 0
-      l[13] = sel ? sel[1] : 0
-      l[14] = Number(Boolean(sel))
-      l[15] = 0
-      this.device.queue.writeBuffer(this.loupeUniform, 0, l)
-      pass.setPipeline(this.loupePipeline)
-      pass.setBindGroup(0, this.loupeGroup)
-      pass.draw(6)
-    } else if (p.cursor) {
-      const cur = this.cursorScratch
-      cur[0] = p.cursor[0]
-      cur[1] = p.cursor[1]
-      cur[2] = this.outWidth
-      cur[3] = this.outHeight
-      cur[4] = p.ratio
-      cur[5] = 0
-      cur[6] = 0
-      cur[7] = 0
-      this.device.queue.writeBuffer(this.cursorUniform, 0, cur)
-      pass.setPipeline(this.cursorPipeline)
-      pass.setBindGroup(0, this.cursorGroup)
-      pass.draw(6)
-    }
+  begin(encoder: GPUCommandEncoder, hdr: boolean, storeDepth = false, lowRes = false, tile?: TileRect) {
+    const ready = this.targets.requireReady()
+    const bank = this.targets.surfaceBank(ready, lowRes)
+    const firstTile = !tile || tile.index === 0
+    const lastTile = !tile || tile.index === tile.count - 1
+    const loadOp = firstTile ? 'clear' : 'load'
+    const keepDepth = storeDepth || !lastTile
+    const { color, depth } = this.passes
+    color.view = bank.multisample.view
+    color.resolveTarget = lastTile ? bank.scene.view : undefined
+    color.clearValue = this.transparent ? transparentClear : hdr ? hdrClear : sdrClear
+    color.loadOp = loadOp
+    color.storeOp = lastTile ? 'discard' : 'store'
+    depth.view = bank.depth.view
+    depth.depthLoadOp = loadOp
+    depth.depthStoreOp = keepDepth ? 'store' : 'discard'
+    const pass = this.passes.beginSurface(encoder, '4x MSAA Earth surface')
+    if (tile) pass.setScissorRect(tile.x, tile.y, tile.width, tile.height)
+    return pass
   }
 
   finish(
@@ -747,184 +310,351 @@ export class PostProcess {
     redrawSurface: boolean,
     rebuildDisplay: boolean,
   ) {
+    const ready = this.targets.requireReady()
     const pendingTile = redrawSurface && Boolean(p.tile && p.tile.index < p.tile.count - 1)
     if (pendingTile) {
-      // Intermediate native settle tile: high-res targets are still accumulating, so keep the
-      // last completed display image on screen with live hover (using display-space hover when
-      // activeBank is high, or full linear hover when activeBank is the untouched low bank).
-      packPostUniforms(this.compositeScratch, {
-        hoverScreen: p.hoverScreen ?? null,
-        hdr: p.hdr,
-        exposure: p.exposure,
-        glow: p.glow,
-        ratio: p.ratio,
-        dataBoundary: p.dataBoundary && this.activeBank.coverageValid,
-        displayOnlyHover: this.activeBank === this.high,
-        hoverBody: p.hoverBody,
-        outWidth: this.outWidth,
-        outHeight: this.outHeight,
-        markers: p.markers,
-        bakedMode: this.displayedMotion ? 2 : this.bakedStaticMarkers ? 1 : 0,
-        hasOrbits: Boolean(this.activeBank.lastOrbitView),
-        bakeMarkers: this.displayedMotion || this.bakedStaticMarkers,
-      })
-      this.device.queue.writeBuffer(this.compositeUniform, 0, this.compositeScratch)
-      const pass = encoder.beginRenderPass({
-        label: 'Present cached surface during tile settle',
-        colorAttachments: [{ view: output, loadOp: 'clear', storeOp: 'store' }],
-      })
-      pass.setPipeline(this.presentationPipeline)
-      pass.setBindGroup(0, this.activeBank.presentationGroup)
-      pass.draw(3)
-      this.drawOverlay(pass, p)
-      pass.end()
+      // Show the last completed image while the high-res bank accumulates the next image.
+      const bank = ready.active
+      const bakedMode = this.displayedMotion ? 2 : this.bakedStaticMarkers ? 1 : 0
+      this.uniforms.writePresentation(p, ready.high, bank === ready.high, bakedMode, Boolean(bank.lastOrbitCoverage))
+      this.present(encoder, output, p, ready, 'Present cached surface during tile settle')
       return { bloom: false, composition: false, motion: false }
     }
-    const bank = redrawSurface ? (p.lowRes ? this.ensureLowBank() : this.high) : this.activeBank
-    const bankSwitched = bank !== this.activeBank
-    this.activeBank = bank
-    const willBlur = redrawSurface && Boolean(p.motion && this.motionPipeline && this.motionUniform)
-    const orbitView =
-      redrawSurface && p.prepareOrbits ? p.prepareOrbits(encoder, bank.depthOnlyView, bank.width, bank.height) : null
-    if (redrawSurface) bank.lastOrbitView = orbitView
-    const activeOrbitView = redrawSurface ? orbitView : bank.lastOrbitView
-    const canBakeStatic = Boolean(this.staticResolvePipeline && bank.hasMultisample)
-    const hasSelMarker = p.markers[10] > 0.005 || p.markers[14] > 0.005 || p.markers[18] > 0.005
-    let staticMarkersChanged = false
-    for (let i = 0; i < 12; i++) {
-      if (this.lastStaticMarkers[i] !== Math.fround(p.markers[8 + i])) {
-        staticMarkersChanged = true
-        break
-      }
-    }
-    const willBakeStaticMarkers = !willBlur && canBakeStatic && hasSelMarker
-    const sceneNeedsStaticResolve =
-      !willBlur &&
-      Boolean(this.staticResolvePipeline && bank.hasMultisample) &&
-      (redrawSurface
-        ? willBakeStaticMarkers || Boolean(activeOrbitView)
-        : (this.displayedMotion && (willBakeStaticMarkers || Boolean(activeOrbitView))) ||
-          this.bakedStaticMarkers !== willBakeStaticMarkers ||
-          (willBakeStaticMarkers && (staticMarkersChanged || rebuildDisplay || bank.annotationsUpdated)))
-    packPostUniforms(this.compositeScratch, {
-      hoverScreen: p.hoverScreen ?? null,
-      hdr: p.hdr,
-      exposure: p.exposure,
-      glow: p.glow,
-      ratio: p.ratio,
-      dataBoundary: p.dataBoundary && bank.coverageValid,
-      displayOnlyHover: false,
-      hoverBody: p.hoverBody,
-      outWidth: this.outWidth,
-      outHeight: this.outHeight,
-      markers: p.markers,
-      bakedMode: willBlur ? 2 : willBakeStaticMarkers ? 1 : 0,
-      hasOrbits: Boolean(activeOrbitView),
-      bakeMarkers: willBlur || willBakeStaticMarkers,
-    })
-    this.device.queue.writeBuffer(this.compositeUniform, 0, this.compositeScratch)
-    const motion = redrawSurface && this.encodeMotion(encoder, bank, p.motion, orbitView)
-    if (redrawSurface && p.postMotionAtmospheres) {
-      p.postMotionAtmospheres(
-        encoder,
-        bank.multisampleView,
-        bank.sceneView,
-        motion ? bank.motionTargetView! : null,
-        bank.depthOnlyView,
-      )
-    }
-    let staticResolved = false
-    if (sceneNeedsStaticResolve) {
-      staticResolved = this.encodeStaticResolve(encoder, bank, activeOrbitView)
-      this.bakedStaticMarkers = willBakeStaticMarkers
-      for (let i = 0; i < 12; i++) this.lastStaticMarkers[i] = Math.fround(p.markers[8 + i])
-    } else if (redrawSurface && !motion) {
-      this.bakedStaticMarkers = false
-      this.lastStaticMarkers.fill(0)
-    }
-    bank.annotationsUpdated = false
-    if (!this.staticResolvePipeline && orbitView && p.compositeOrbits) {
-      p.compositeOrbits(encoder, bank.multisampleView, bank.sceneView)
-    }
+    return this.finishScene(encoder, output, p, ready, redrawSurface, rebuildDisplay)
+  }
+
+  private finishScene(
+    encoder: GPUCommandEncoder,
+    output: GPUTextureView,
+    p: Presentation,
+    ready: ReadyTargets,
+    redrawSurface: boolean,
+    rebuildDisplay: boolean,
+  ) {
+    const bank = redrawSurface ? this.targets.surfaceBank(ready, p.lowRes) : ready.active
+    const bankSwitched = bank !== ready.active
+    ready.active = bank
+    const resolved = this.resolveScene(encoder, ready, p, redrawSurface, rebuildDisplay)
+    const motion = resolved.motion
+    const postScene = redrawSurface ? this.encodePostScene(encoder, ready, p) : null
+    const source = resolved.source ?? postScene ?? bank.baseSource
     const motionChanged = motion !== this.displayedMotion
-    const sceneUpdated = redrawSurface || staticResolved
+    const sceneUpdated = redrawSurface || resolved.updated
     if (sceneUpdated || motionChanged) bank.bloomValid = false
     const rebuildBloom = p.hdr && p.glow > 0 && !bank.bloomValid
-    if (rebuildBloom) {
-      const bloomRatio = (bank.width / Math.max(1, this.outWidth)) * p.ratio
-      for (let i = 0; i < 3; i++) {
-        this.bloomScratch[0] = i === 0 ? 1 / bank.width : i === 1 ? (2 * bloomRatio) / bank.width : 0
-        this.bloomScratch[1] = i === 0 ? 1 / bank.height : i === 2 ? (2 * bloomRatio) / bank.height : 0
-        this.bloomScratch[2] = Number(i === 0)
-        this.bloomScratch[3] = 0
-        this.device.queue.writeBuffer(this.bloomUniforms[i], 0, this.bloomScratch)
-        const pass = encoder.beginRenderPass({
-          label: `Bloom pass ${i}`,
-          colorAttachments: [{ view: bank.bloom[i % 2].createView(), loadOp: 'clear', storeOp: 'store' }],
-        })
-        pass.setPipeline(this.bloomPipeline)
-        pass.setBindGroup(0, i === 0 && motion ? bank.motionBloomGroup! : bank.bloomGroups[i])
-        pass.draw(3)
-        pass.end()
-      }
-      bank.bloomValid = true
-    }
-    const composition =
-      rebuildDisplay || sceneUpdated || rebuildBloom || motionChanged || bankSwitched || !this.displayValid
-    if (composition) {
-      const pass = encoder.beginRenderPass({
-        label: 'Cache tone map and coverage',
-        colorAttachments: [{ view: this.display.createView(), loadOp: 'clear', storeOp: 'store' }],
-      })
-      pass.setPipeline(this.compositionPipeline)
-      pass.setBindGroup(0, motion ? bank.motionCompositionGroup! : bank.compositionGroup)
-      pass.draw(3)
-      pass.end()
-      this.displayValid = true
-    }
-    const pass = encoder.beginRenderPass({
-      label: 'Present cached surface and markers',
-      colorAttachments: [{ view: output, loadOp: 'clear', storeOp: 'store' }],
+    if (rebuildBloom) this.encodeBloom(encoder, ready, p.ratio, source)
+    const composition = this.finishOutput(encoder, output, p, ready, source, {
+      redrawSurface,
+      rebuildDisplay,
+      sceneUpdated,
+      rebuildBloom,
+      motion,
+      motionChanged,
+      bankSwitched,
     })
-    pass.setPipeline(this.presentationPipeline)
-    pass.setBindGroup(0, bank.presentationGroup)
-    pass.draw(3)
-    this.drawOverlay(pass, p)
-    pass.end()
     this.displayedMotion = motion
     return { bloom: rebuildBloom, composition, motion }
   }
 
-  private releaseTargets() {
-    this.destroyBank(this.high)
-    this.destroyBank(this.low)
-    this.low = null
-    this.display?.destroy()
+  private finishOutput(
+    encoder: GPUCommandEncoder,
+    output: GPUTextureView,
+    p: Presentation,
+    ready: ReadyTargets,
+    source: SceneBindings,
+    flags: {
+      redrawSurface: boolean
+      rebuildDisplay: boolean
+      sceneUpdated: boolean
+      rebuildBloom: boolean
+      motion: boolean
+      motionChanged: boolean
+      bankSwitched: boolean
+    },
+  ) {
+    if (p.directCompose && flags.redrawSurface && !flags.motion) {
+      this.encodeComposition(encoder, ready, source, output, 'Direct tone map')
+      this.displayValid = false
+      return true
+    }
+    const composition =
+      flags.rebuildDisplay ||
+      flags.sceneUpdated ||
+      flags.rebuildBloom ||
+      flags.motionChanged ||
+      flags.bankSwitched ||
+      !this.displayValid
+    if (composition) this.encodeComposition(encoder, ready, source)
+    this.present(encoder, output, p, ready, 'Present cached surface and markers')
+    return composition
+  }
+
+  private prepareOrbits(encoder: GPUCommandEncoder, bank: RenderBank, prepare: PrepareOrbits | undefined) {
+    return (bank.lastOrbitCoverage = prepare?.(encoder, bank.depth.view, bank.width, bank.height) ?? null)
+  }
+
+  private resolveScene(
+    encoder: GPUCommandEncoder,
+    ready: ReadyTargets,
+    p: Presentation,
+    redrawSurface: boolean,
+    rebuildDisplay: boolean,
+  ): { source: SceneBindings | null; motion: boolean; updated: boolean } {
+    const { active: bank, high, pipelines } = ready
+    const motionInput = redrawSurface && pipelines.getMotion ? p.motion : undefined
+    const activeOrbits = redrawSurface ? this.prepareOrbits(encoder, bank, p.prepareOrbits) : bank.lastOrbitCoverage
+    const canBakeStatic = Boolean(pipelines.getStaticResolve)
+    const hasSelectedMarkers = packSelectedMarkers(this.selectedMarkerScratch, p.markers)
+    const willBakeStaticMarkers = !motionInput && canBakeStatic && hasSelectedMarkers
+    const needsStaticTarget = !motionInput && canBakeStatic && (willBakeStaticMarkers || Boolean(activeOrbits))
+    const rebuildStatic =
+      needsStaticTarget &&
+      this.needsStaticResolve(redrawSurface, rebuildDisplay, bank, activeOrbits, willBakeStaticMarkers)
+    this.uniforms.writePresentation(
+      p,
+      high,
+      false,
+      motionInput ? 2 : willBakeStaticMarkers ? 1 : 0,
+      Boolean(activeOrbits),
+    )
+    const motion = motionInput ? this.encodeMotion(encoder, ready, motionInput, activeOrbits) : null
+    const restoredAtmosphere = this.encodePostMotionAtmospheres(encoder, bank, p, redrawSurface, motion)
+    bank.annotationsUpdated = false
+    if (motion) {
+      this.displayedStaticResolve = false
+      return { source: motion, motion: true, updated: true }
+    }
+    return this.resolveStaticTarget(encoder, ready, activeOrbits, {
+      needsTarget: needsStaticTarget,
+      needsRebuild: rebuildStatic || restoredAtmosphere,
+      willBakeMarkers: willBakeStaticMarkers,
+      restoredAtmosphere,
+    })
+  }
+
+  private encodePostMotionAtmospheres(
+    encoder: GPUCommandEncoder,
+    bank: RenderBank,
+    p: Presentation,
+    redrawSurface: boolean,
+    motion: SceneBindings | null,
+  ) {
+    if (redrawSurface) {
+      if (motion && p.postMotionAtmospheres) {
+        p.postMotionAtmospheres(encoder, motion.view, bank.depth.view)
+        bank.needsStaticAtmosphere = true
+      } else {
+        bank.needsStaticAtmosphere = false
+      }
+      return false
+    }
+    if (!motion && bank.needsStaticAtmosphere && p.postMotionAtmospheres) {
+      p.postMotionAtmospheres(encoder, bank.scene.view, bank.depth.view)
+      bank.needsStaticAtmosphere = false
+      return true
+    }
+    return false
+  }
+
+  private resolveStaticTarget(
+    encoder: GPUCommandEncoder,
+    ready: ReadyTargets,
+    orbits: OrbitCoverage | null,
+    state: {
+      needsTarget: boolean
+      needsRebuild: boolean
+      willBakeMarkers: boolean
+      restoredAtmosphere: boolean
+    },
+  ): { source: SceneBindings | null; motion: boolean; updated: boolean } {
+    if (state.needsTarget) {
+      if (state.needsRebuild || !ready.active.motion) {
+        const target = this.encodeStaticResolve(encoder, ready, orbits)
+        this.bakedStaticMarkers = state.willBakeMarkers
+        this.lastStaticMarkers.set(this.selectedMarkerScratch)
+        this.displayedStaticResolve = Boolean(target)
+        return { source: target, motion: false, updated: Boolean(target) || state.restoredAtmosphere }
+      }
+      this.displayedStaticResolve = true
+      return { source: ready.active.motion, motion: false, updated: false }
+    }
+    const cleared = this.bakedStaticMarkers || this.displayedStaticResolve
+    this.bakedStaticMarkers = false
+    this.lastStaticMarkers.fill(0)
+    this.displayedStaticResolve = false
+    return { source: null, motion: false, updated: state.restoredAtmosphere || cleared }
+  }
+
+  private needsStaticResolve(
+    redrawSurface: boolean,
+    rebuildDisplay: boolean,
+    bank: RenderBank,
+    orbits: OrbitCoverage | null,
+    willBakeMarkers: boolean,
+  ) {
+    const needsResolve = willBakeMarkers || Boolean(orbits)
+    if (redrawSurface) return needsResolve
+    if (this.displayedMotion && needsResolve) return true
+    if (this.bakedStaticMarkers !== willBakeMarkers) return true
+    if (!willBakeMarkers) return false
+    if (rebuildDisplay || bank.annotationsUpdated) return true
+    for (let i = 0; i < this.lastStaticMarkers.length; i++) {
+      if (this.lastStaticMarkers[i] !== this.selectedMarkerScratch[i]) return true
+    }
+    return false
+  }
+
+  private encodeStaticResolve(
+    encoder: GPUCommandEncoder,
+    { active: bank, pipelines }: ReadyTargets,
+    orbits: OrbitCoverage | null,
+  ) {
+    const pipeline = pipelines.getStaticResolve?.()
+    if (!pipeline) return null
+    const target = this.targets.ensureMotion(pipelines, bank)
+    if (!bank.staticResolveGroup || bank.staticResolveOrbits !== orbits) {
+      bank.staticResolveGroup = this.device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 1, resource: bank.scene.view },
+          { binding: 3, resource: { buffer: this.uniforms.composite } },
+          { binding: 4, resource: bank.geographyView },
+          ...this.targets.orbitEntries(orbits),
+        ],
+      })
+      bank.staticResolveOrbits = orbits
+    }
+    const pass = this.passes.beginFullscreen(encoder, 'Static marker and orbit resolve', target.view)
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0, bank.staticResolveGroup)
+    pass.draw(3)
+    pass.end()
+    return target
+  }
+
+  private encodeMotion(
+    encoder: GPUCommandEncoder,
+    { active: bank, pipelines }: ReadyTargets,
+    motion: MotionBlurUniforms,
+    orbits: OrbitCoverage | null,
+  ) {
+    const pipeline = pipelines.getMotion?.()
+    if (!pipeline) return null
+    const motionUniform = this.uniforms.motionBuffer()
+    const target = this.targets.ensureMotion(pipelines, bank)
+    if (!bank.motionGroup || bank.motionOrbits !== orbits) {
+      bank.motionGroup = this.device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: motionUniform } },
+          { binding: 1, resource: bank.scene.view },
+          { binding: 2, resource: bank.depth.view },
+          { binding: 3, resource: { buffer: this.uniforms.composite } },
+          { binding: 4, resource: bank.geographyView },
+          ...this.targets.orbitEntries(orbits),
+        ],
+      })
+      bank.motionOrbits = orbits
+    }
+    this.device.queue.writeBuffer(motionUniform, 0, motion)
+    const pass = this.passes.beginFullscreen(encoder, 'Camera motion blur', target.view)
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0, bank.motionGroup)
+    pass.draw(3)
+    pass.end()
+    return target
+  }
+
+  private encodePostScene(encoder: GPUCommandEncoder, { active: bank, pipelines }: ReadyTargets, p: Presentation) {
+    const view = p.postScene?.(encoder, bank.scene.view, bank.width, bank.height)
+    return view ? this.targets.bindPostScene(pipelines, bank, view) : null
+  }
+
+  private encodeBloom(
+    encoder: GPUCommandEncoder,
+    { active: bank, high, pipelines }: ReadyTargets,
+    ratio: number,
+    source: SceneBindings,
+  ) {
+    const bloomRatio = (bank.width / Math.max(1, high.width)) * ratio
+    for (let i = 0; i < bloomLabels.length; i++) {
+      this.uniforms.writeBloom(i, bank.width, bank.height, bloomRatio)
+      const pass = this.passes.beginFullscreen(encoder, bloomLabels[i], bank.bloom[i % 2].view)
+      pass.setPipeline(pipelines.bloom)
+      pass.setBindGroup(0, i === 0 ? source.bloomGroup : bank.bloomBlurGroups[i - 1])
+      pass.draw(3)
+      pass.end()
+    }
+    bank.bloomValid = true
+  }
+
+  private encodeComposition(
+    encoder: GPUCommandEncoder,
+    { display, pipelines }: ReadyTargets,
+    source: SceneBindings,
+    targetView: GPUTextureView = display.view,
+    label = 'Cache tone map',
+  ) {
+    const pass = this.passes.beginFullscreen(encoder, label, targetView)
+    pass.setPipeline(pipelines.composition)
+    pass.setBindGroup(0, source.compositionGroup)
+    pass.draw(3)
+    pass.end()
+    if (targetView === display.view) this.displayValid = true
+  }
+
+  private present(
+    encoder: GPUCommandEncoder,
+    output: GPUTextureView,
+    p: Presentation,
+    { active, high, pipelines }: ReadyTargets,
+    label: string,
+  ) {
+    const pass = this.passes.beginFullscreen(encoder, label, output)
+    pass.setPipeline(pipelines.presentation)
+    pass.setBindGroup(0, active.presentationGroup)
+    pass.draw(3)
+    this.drawOverlay(pass, p, high, pipelines)
+    pass.end()
+  }
+
+  private drawOverlay(pass: GPURenderPassEncoder, p: Presentation, viewport: RenderBank, pipelines: PostPipelines) {
+    const loupe = this.targets.loupe
+    if (p.loupe && loupe) {
+      this.uniforms.writeLoupe(p, p.loupe, viewport)
+      pass.setPipeline(pipelines.getLoupe())
+      pass.setBindGroup(0, loupe.group)
+      pass.draw(6)
+    } else if (p.cursor) {
+      this.uniforms.writeCursor(p.cursor, viewport, p.ratio)
+      const pipeline = pipelines.getCursor()
+      this.cursorGroup ??= this.device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: this.uniforms.cursor } }],
+      })
+      pass.setPipeline(pipeline)
+      pass.setBindGroup(0, this.cursorGroup)
+      pass.draw(6)
+    }
+  }
+
+  private resetDisplay() {
+    this.passes.reset(this.targets.emptyOrbit.view)
     this.displayValid = false
     this.displayedMotion = false
+    this.displayedStaticResolve = false
     this.bakedStaticMarkers = false
     this.lastStaticMarkers.fill(0)
   }
 
   suspend() {
-    if (!this.key) return
-    this.releaseTargets()
-    this.key = ''
+    this.targets.release()
+    this.resetDisplay()
   }
 
   destroy() {
     this.suspend()
-    this.loupeScene?.destroy()
-    this.loupeMultisample?.destroy()
-    this.loupeDepth?.destroy()
-    this.loupeScene = this.loupeMultisample = this.loupeDepth = undefined
-    this.loupeGroup = undefined
-    this.emptyCoverage.destroy()
-    this.emptyOrbitMsaa.destroy()
-    this.motionUniform?.destroy()
-    this.bloomUniforms.forEach(buffer => buffer.destroy())
-    this.compositeUniform.destroy()
-    this.cursorUniform.destroy()
-    this.loupeUniform.destroy()
+    this.targets.destroy()
+    this.uniforms.destroy()
   }
 }

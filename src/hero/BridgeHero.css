@@ -1,0 +1,271 @@
+@font-face {
+  font-family: "DM Sans";
+  font-style: normal;
+  font-weight: 400 600;
+  src: url("../workspace/fonts/dm-sans.woff2") format("woff2");
+  font-display: swap;
+}
+
+.bridge-hero {
+  position: fixed;
+  inset: 0;
+  z-index: 5000;
+  isolation: isolate;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: #000000;
+  color: #f2f1ef;
+  font-family: "DM Sans", system-ui, sans-serif;
+  opacity: 1;
+  transition: opacity 320ms ease-out;
+}
+
+.bridge-hero[data-leaving] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.bridge-hero-scroll-track {
+  position: relative;
+  height: 320svh;
+  min-height: 80rem;
+}
+
+.bridge-hero-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: grid;
+  align-items: start;
+  height: 100svh;
+  min-height: 29rem;
+  overflow: hidden;
+  --hero-bayer-opacity: 1;
+  --bridge-scroll-cue-opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bridge-hero {
+    transition: none;
+  }
+}
+
+.bridge-hero-canvas {
+  position: fixed;
+  z-index: 0;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.bridge-exit-scroll-track {
+  position: relative;
+  z-index: 1;
+  height: 185svh;
+  min-height: 54rem;
+  pointer-events: none;
+}
+
+.bridge-exit-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 100svh;
+  min-height: 29rem;
+  overflow: hidden;
+  pointer-events: none;
+  --bridge-scroll-cue-opacity: 0;
+}
+
+.bridge-hero-copy {
+  position: relative;
+  z-index: 1;
+  justify-self: start;
+  max-width: min(44rem, calc(100vw - 3rem));
+  margin: clamp(3.4rem, 9.2svh, 7rem) 0 0 clamp(2rem, 5vw, 6.8rem);
+}
+
+/* ---------- Constellation Wordmark (WebGPU HDR + invisible accessible text overlay) ---------- */
+
+.constellation-stage {
+  position: relative;
+  width: clamp(20.5rem, 42vw, 41rem);
+  aspect-ratio: 616 / 246;
+  margin: 0 0 1.65rem;
+}
+
+.constellation-a11y-heading {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 6% 0 4%;
+  font-family: "Cinzel Decorative", Georgia, serif;
+  font-weight: 400;
+  font-size: clamp(2.4rem, 5.1vw, 5.1rem);
+  line-height: 1.08;
+  letter-spacing: 0.16em;
+  color: transparent;
+  user-select: text;
+  cursor: default;
+}
+
+.constellation-a11y-row {
+  display: block;
+  width: fit-content;
+  color: transparent;
+}
+
+.constellation-a11y-row-2 {
+  padding-left: 5%;
+}
+
+.constellation-a11y-heading::selection,
+.constellation-a11y-row::selection {
+  background: rgba(255, 214, 158, 0.2);
+  color: transparent;
+}
+
+.constellation-bayer-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  user-select: none;
+  opacity: var(--hero-bayer-opacity);
+}
+
+.hero-bayer-label {
+  font:
+    400 10px / 1 Georgia,
+    serif;
+  font-style: italic;
+  fill: rgba(245, 228, 202, 0.56);
+  letter-spacing: 0.04em;
+}
+
+.bridge-hero-cta {
+  position: absolute;
+  z-index: 1;
+  bottom: clamp(2.4rem, 6svh, 4.4rem);
+  display: block;
+  width: clamp(15.2rem, 21.5vw, 22rem);
+  aspect-ratio: 378 / 62;
+  transform-origin: 0 0;
+  color: transparent;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.bridge-hero-cta--entry {
+  right: clamp(1.6rem, 4vw, 5.2rem);
+}
+
+.bridge-hero-cta--exit {
+  left: clamp(1.6rem, 4vw, 5.2rem);
+}
+
+.bridge-hero-cta:focus-visible {
+  outline: 1px solid rgba(255, 224, 178, 0.55);
+  outline-offset: 4px;
+}
+
+.bridge-hero-scroll-cue {
+  --cue-r: 124svh;
+  --cue-h: 5.4svh;
+  --cue-w: min(74svh, 100%);
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  display: block;
+  width: var(--cue-w);
+  height: var(--cue-h);
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  background: transparent;
+  cursor: pointer;
+  opacity: var(--bridge-scroll-cue-opacity);
+  transform: translateX(-50%);
+}
+
+.bridge-hero-scroll-cue::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  width: calc(var(--cue-r) * 2 - 10px);
+  height: calc(var(--cue-r) * 2 - 10px);
+  border: 1px solid rgba(255, 224, 178, 0.72);
+  border-radius: 50%;
+  box-shadow: inset 0 0 8px rgba(242, 207, 148, 0.28);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateX(-50%);
+  transition: opacity 160ms ease-out;
+}
+
+.bridge-hero-scroll-cue--entry {
+  bottom: 0;
+  clip-path: circle(var(--cue-r) at 50% var(--cue-r));
+}
+
+.bridge-hero-scroll-cue--entry::after {
+  top: 5px;
+}
+
+.bridge-hero-scroll-cue--exit {
+  top: 0;
+  clip-path: circle(var(--cue-r) at 50% calc(100% - var(--cue-r)));
+}
+
+.bridge-hero-scroll-cue--exit::after {
+  bottom: 5px;
+}
+
+.bridge-hero-scroll-cue:focus-visible {
+  outline: none;
+}
+
+.bridge-hero-scroll-cue:focus-visible::after {
+  opacity: 1;
+}
+
+.bridge-hero-cta-a11y {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.bridge-hero-error {
+  position: absolute;
+  z-index: 2;
+  inset: auto 1.5rem 2rem;
+  margin: 0;
+  color: #f7b3a8;
+  text-align: center;
+  font-size: 0.82rem;
+}
+
+/* ---------- Site Interior Emerging Inside the Black Hole Event Horizon ---------- */
+
+.bridge-site-shell {
+  position: relative;
+  z-index: 3;
+  margin-top: -100svh;
+  min-height: 110svh;
+  padding: clamp(5rem, 12svh, 8.5rem) 0 clamp(5rem, 11svh, 8.5rem);
+  background: transparent;
+  /* Edge-bleeding plates crop cleanly at the viewport without creating a scroll container (sticky stays alive). */
+  overflow-x: clip;
+  will-change: clip-path, opacity;
+}

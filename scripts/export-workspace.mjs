@@ -10,7 +10,9 @@ import { hydrateAssets } from './hydrate-assets.mjs'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const args = process.argv.slice(2)
 const offline = args.includes('--offline')
-if (offline) await hydrateAssets()
+if (offline) {
+  for (const group of ['render', 'world']) await hydrateAssets(group)
+}
 const destination = resolve(
   root,
   args.find(arg => arg !== '--offline') || `exports/earth-connect-workspace${offline ? '-offline' : ''}.html`,
@@ -19,16 +21,15 @@ const temporary = `${destination}.${process.pid}.tmp`
 const read = file => readFile(resolve(root, file), 'utf8')
 const world = 'compute-data/world/'
 const terrain = 'textures/'
-const image = `${terrain}earth-blue-marble.jpg`
 const earth = `${terrain}earth-terrain.bin`
-const sky = `${terrain}nasa-deep-star-map.webp`
-const textures = [image, earth, sky]
+const sky = `${terrain}nasa-deep-star-map.avif`
+const textures = [earth, sky]
 const assets = [
   ...textures,
   `${terrain}moon-terrain.bin`,
   `${terrain}mars-terrain.bin`,
-  `${terrain}moon-albedo.webp`,
-  `${terrain}mars-albedo.webp`,
+  `${terrain}moon-albedo.avif`,
+  `${terrain}mars-albedo.avif`,
 ]
 
 const wasm = await readFile(resolve(root, 'src/earth-score/zstd.wasm'))

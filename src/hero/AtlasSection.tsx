@@ -1,0 +1,520 @@
+import { Collapsible } from '@base-ui/react/collapsible'
+import { Tabs } from '@base-ui/react/tabs'
+import { ArrowUpRight, Code2, Compass, Crosshair, X } from 'lucide-react'
+import { AnimatePresence, m } from 'motion/react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { SurfaceRenderer } from '../shader-test/renderer.ts'
+import type { EarthWorkspaceResources } from '../workspace/earthWorkspaceResources.ts'
+import { scoreManifestUrl, type WorkspaceAssets } from '../workspace/workspaceAssets.ts'
+import { buildSiteShader, SITES, type SiteId, type SiteShaderRule } from './editorialData.ts'
+import { CoordFlow, EdTooltip } from './editorialUi.tsx'
+import { observeSection } from './sectionVisibility.ts'
+import { highlightWgslLine } from './wgslHighlight.tsx'
+
+function TogglePair({
+  label,
+  active,
+  firstLabel,
+  secondLabel,
+  firstValue,
+  onChange,
+}: {
+  label: string
+  active: boolean
+  firstLabel: string
+  secondLabel: string
+  firstValue: boolean
+  onChange: (value: boolean) => void
+}) {
+  const value = active === firstValue ? 'first' : 'second'
+  return (
+    <div className="atlas-toggle-pair">
+      <span className="atlas-toggle-label" aria-hidden="true">
+        {label}
+      </span>
+      <Tabs.Root
+        value={value}
+        onValueChange={next => {
+          if (next === 'first') onChange(firstValue)
+          else if (next === 'second') onChange(!firstValue)
+        }}
+      >
+        <Tabs.List className="atlas-segment-list" aria-label={label}>
+          <Tabs.Tab value="first" className="atlas-segment-btn">
+            {firstLabel}
+          </Tabs.Tab>
+          <Tabs.Tab value="second" className="atlas-segment-btn">
+            {secondLabel}
+          </Tabs.Tab>
+          <Tabs.Indicator className="atlas-segment-indicator" />
+        </Tabs.List>
+      </Tabs.Root>
+    </div>
+  )
+}
+
+async function dispatchAtlasShader(
+  renderer: SurfaceRenderer,
+  world: ReturnType<EarthWorkspaceResources['acquireWorld']>,
+  shader: SiteShaderRule,
+  signal: AbortSignal,
+) {
+  const config = renderer.scoreBankConfig
+  if (!config) throw new Error('WebGPU is still initializing. Try again shortly.')
+  const lease = await world.acquireScore(shader.source, config, signal)
+  if (signal.aborted) {
+    lease.release()
+    return null
+  }
+  renderer.setSharedComputedScores(lease, { name: shader.name, description: shader.description })
+  const best = renderer.bestScoreLocation
+  return best ? { latitude: best.latitude, longitude: best.longitude } : null
+}
+
+type AtlasEnvironment = {
+  renderer: SurfaceRenderer
+  world: ReturnType<EarthWorkspaceResources['acquireWorld']>
+}
+
+function useAtlasVisibility(
+  scrollerRef: React.RefObject<HTMLElement | null>,
+  rendererRef: React.RefObject<SurfaceRenderer | null>,
+) {
+  const sectionRef = useRef<HTMLElement>(null)
+  const visibleRef = useRef(typeof IntersectionObserver === 'undefined')
+
+  useEffect(() => {
+    const scroller = scrollerRef.current
+    const el = sectionRef.current
+    return observeSection(el, scroller, '200px 0px', visible => {
+      visibleRef.current = visible
+      rendererRef.current?.setPaused(!visible)
+    })
+  }, [scrollerRef, rendererRef])
+
+  return { sectionRef, visibleRef }
+}
+
+function useAtlasRenderer(
+  assets: WorkspaceAssets,
+  resources: EarthWorkspaceResources,
+  scrollerRef: React.RefObject<HTMLElement | null>,
+  signalInitialReady: () => void,
+) {
+  const [atlasError, setAtlasError] = useState<string | null>(null)
+  const [atlasEnv, setAtlasEnv] = useState<AtlasEnvironment | null>(null)
+  const [canvasReady, setCanvasReady] = useState(false)
+
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const rendererRef = useRef<SurfaceRenderer | null>(null)
+  const settledRendererRef = useRef<SurfaceRenderer | null>(null)
+  const { sectionRef, visibleRef } = useAtlasVisibility(scrollerRef, rendererRef)
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) {
+      signalInitialReady()
+      return
+    }
+    const controller = new AbortController()
+    const { signal } = controller
+    let renderer: SurfaceRenderer | null = null
+    let world: ReturnType<EarthWorkspaceResources['acquireWorld']> | null = null
+
+    const bindWorldForDevice = (instance: SurfaceRenderer, device: GPUDevice | null) => {
+      world?.release()
+      world = null
+      settledRendererRef.current = null
+      if (!device || signal.aborted) {
+        setCanvasReady(false)
+        setAtlasEnv(null)
+        return
+      }
+      world = resources.acquireWorld(device, {
+        manifestUrl: scoreManifestUrl,
+        readAsset: assets.readAsset,
+      })
+      setAtlasError(null)
+      setAtlasEnv({ renderer: instance, world })
+    }
+
+    const onComputeDeviceChange = () => {
+      if (signal.aborted || !renderer) return
+      bindWorldForDevice(renderer, renderer.computeDevice)
+    }
+    canvas.addEventListener('computedevicechange', onComputeDeviceChange, { signal })
+
+    void (async () => {
+      try {
+        const instance = await SurfaceRenderer.create(
+          canvas,
+          () => {},
+          err => {
+            if (!signal.aborted) setAtlasError(err.message)
+          },
+          () => {},
+          {
+            transparent: true,
+            peakLoupe: true,
+            initialProjection: 'plane',
+            initialPhase: 'prepare',
+            signal,
+            acquireDevice: resources.acquireDevice,
+            assets: assets.url,
+            loadTerrain: resources.acquireTerrain,
+            initialOptions: {
+              contextFloor: 0.08,
+              contextOpacity: 0.28,
+              contourOpacity: 0.2,
+              relief: 18,
+              bloom: 0.22,
+              emission: 1.45,
+              imagery: false,
+            },
+          },
+        )
+        if (signal.aborted) {
+          instance.destroy()
+          return
+        }
+        renderer = instance
+        rendererRef.current = instance
+        instance.setPaused(!visibleRef.current)
+        bindWorldForDevice(instance, instance.computeDevice)
+      } catch (err) {
+        if (!signal.aborted) {
+          setAtlasError(err instanceof Error ? err.message : String(err))
+          signalInitialReady()
+        }
+      }
+    })()
+
+    return () => {
+      controller.abort()
+      rendererRef.current = null
+      settledRendererRef.current = null
+      setCanvasReady(false)
+      setAtlasEnv(null)
+      world?.release()
+      world = null
+      renderer?.destroy()
+    }
+  }, [assets, resources, visibleRef, signalInitialReady])
+
+  return { sectionRef, canvasRef, settledRendererRef, atlasEnv, atlasError, setAtlasError, canvasReady, setCanvasReady }
+}
+
+function useAtlasScore(
+  atlasEnv: AtlasEnvironment | null,
+  activeShader: SiteShaderRule,
+  settledRendererRef: React.RefObject<SurfaceRenderer | null>,
+  setCanvasReady: (ready: boolean) => void,
+  setAtlasError: (error: string | null) => void,
+  signalInitialReady: () => void,
+) {
+  const [peak, setPeak] = useState<Awaited<ReturnType<typeof dispatchAtlasShader>>>(null)
+  useEffect(() => {
+    if (!atlasEnv) return
+    const controller = new AbortController()
+    const { signal } = controller
+    void (async () => {
+      try {
+        const needsSettle = settledRendererRef.current !== atlasEnv.renderer
+        const [, , best] = await Promise.all([
+          needsSettle ? atlasEnv.renderer.waitForTerrainReady(signal) : Promise.resolve(),
+          needsSettle ? atlasEnv.renderer.waitForEarthReady(signal) : Promise.resolve(),
+          dispatchAtlasShader(atlasEnv.renderer, atlasEnv.world, activeShader, signal),
+        ])
+        if (signal.aborted) return
+        if (needsSettle) {
+          await atlasEnv.renderer.settleFrame(signal)
+          if (signal.aborted) return
+          atlasEnv.renderer.setPhase('live')
+          settledRendererRef.current = atlasEnv.renderer
+          setCanvasReady(true)
+          signalInitialReady()
+        }
+        setAtlasError(null)
+        setPeak(best)
+      } catch (err) {
+        if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return
+        atlasEnv.renderer.setPhase('live')
+        setAtlasError(err instanceof Error ? err.message : String(err))
+        signalInitialReady()
+      }
+    })()
+    return () => controller.abort()
+  }, [atlasEnv, activeShader, settledRendererRef, setCanvasReady, setAtlasError, signalInitialReady])
+  return peak
+}
+
+function AtlasHeader({
+  activeSite,
+  siteId,
+  setSiteId,
+}: {
+  activeSite: (typeof SITES)[number]
+  siteId: SiteId
+  setSiteId: (site: SiteId) => void
+}) {
+  return (
+    <header className="atlas-header">
+      <Tabs.Root
+        value={siteId}
+        orientation="vertical"
+        onValueChange={value => {
+          if (value === 'jezero' || value === 'apollo' || value === 'tycho') setSiteId(value)
+        }}
+      >
+        <Tabs.List className="atlas-site-nav" aria-label="Planetary comparison sites">
+          {SITES.map(site => (
+            <Tabs.Tab key={site.id} value={site.id} className="atlas-site-btn">
+              <span className="atlas-site-label">{site.label}</span>
+              <span className="atlas-site-body">{site.body}</span>
+            </Tabs.Tab>
+          ))}
+          <Tabs.Indicator className="ed-tab-rail-indicator" />
+        </Tabs.List>
+      </Tabs.Root>
+
+      <EdTooltip label={`${activeSite.body} source coordinates`}>
+        <p className="atlas-origin">
+          <Compass className="ed-icon" size={14} strokeWidth={1.75} aria-hidden="true" />
+          <CoordFlow lat={activeSite.lat} lon={activeSite.lon} />
+        </p>
+      </EdTooltip>
+
+      <AnimatePresence mode="wait" initial={false}>
+        <m.div
+          key={activeSite.id}
+          className="atlas-narrative"
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -4 }}
+          transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <h3 className="atlas-question">{activeSite.question}</h3>
+          <p className="atlas-subline">{activeSite.subline}</p>
+        </m.div>
+      </AnimatePresence>
+    </header>
+  )
+}
+
+type AtlasOptions = Parameters<typeof buildSiteShader>[1]
+
+type Criterion = {
+  option: keyof AtlasOptions
+  label: string
+  firstValue: boolean
+  firstLabel: string
+  secondLabel: string
+}
+
+const CRITERIA: Record<SiteId, readonly Criterion[]> = {
+  jezero: [
+    { option: 'jezeroBasin', label: 'Scope', firstValue: false, firstLabel: '5 km local', secondLabel: '21 km basin' },
+    { option: 'jezeroArid', label: 'Climate', firstValue: true, firstLabel: 'Dry & bare', secondLabel: 'Any climate' },
+  ],
+  apollo: [
+    { option: 'apolloBare', label: 'Ground', firstValue: true, firstLabel: 'Bare ground', secondLabel: 'Any cover' },
+  ],
+  tycho: [
+    {
+      option: 'tychoProminence',
+      label: 'Relief',
+      firstValue: true,
+      firstLabel: 'Full prominence',
+      secondLabel: 'Steepness only',
+    },
+  ],
+}
+
+function AtlasCriteria({
+  siteId,
+  options,
+  onChange,
+}: {
+  siteId: SiteId
+  options: AtlasOptions
+  onChange: (option: keyof AtlasOptions, active: boolean) => void
+}) {
+  return (
+    <div className="atlas-toggles" role="group" aria-label="Comparison criteria">
+      {CRITERIA[siteId].map(({ option, ...labels }) => (
+        <TogglePair key={option} {...labels} active={options[option]} onChange={active => onChange(option, active)} />
+      ))}
+    </div>
+  )
+}
+
+function AtlasFigure({
+  canvasRef,
+  canvasReady,
+  activeSite,
+  activeShader,
+  showCode,
+  setShowCode,
+}: {
+  canvasRef: React.RefObject<HTMLCanvasElement | null>
+  canvasReady: boolean
+  activeSite: (typeof SITES)[number]
+  activeShader: SiteShaderRule
+  showCode: boolean
+  setShowCode: (show: boolean) => void
+}) {
+  const codeLines = activeShader.source.trim().split('\n')
+  return (
+    <Collapsible.Root className="atlas-figure" open={showCode} onOpenChange={setShowCode}>
+      <div className="atlas-stage">
+        <canvas
+          ref={canvasRef}
+          className="atlas-plane-canvas"
+          data-ready={canvasReady ? 'true' : undefined}
+          role="img"
+          aria-label={`Equal Earth map highlighting terrestrial analogues for ${activeSite.label}.`}
+        />
+      </div>
+
+      <div className="atlas-caption">
+        <Collapsible.Trigger className="atlas-code-toggle">
+          {showCode ? (
+            <X className="atlas-code-toggle-mark" size={14} strokeWidth={1.8} aria-hidden="true" />
+          ) : (
+            <Code2 className="atlas-code-toggle-mark" size={15} strokeWidth={1.8} aria-hidden="true" />
+          )}
+          <span>{activeShader.filename}</span>
+        </Collapsible.Trigger>
+      </div>
+
+      <Collapsible.Panel className="atlas-code-panel">
+        <div className="atlas-code-drawer">
+          <pre className="atlas-code-pre" aria-label={`${activeShader.filename} source`}>
+            <code>
+              {codeLines.map((line, idx) => (
+                <span key={`${activeShader.filename}-${idx}`} className="atlas-code-line">
+                  <span className="atlas-code-ln" aria-hidden="true">
+                    {String(idx + 1).padStart(2, '0')}
+                  </span>
+                  <span className="atlas-code-src">{highlightWgslLine(line, idx)}</span>
+                </span>
+              ))}
+            </code>
+          </pre>
+        </div>
+      </Collapsible.Panel>
+    </Collapsible.Root>
+  )
+}
+
+export function AtlasSection({
+  scrollerRef,
+  assets,
+  resources,
+  onOpenWorkspace,
+  onReady,
+}: {
+  scrollerRef: React.RefObject<HTMLElement | null>
+  assets: WorkspaceAssets
+  resources: EarthWorkspaceResources
+  onOpenWorkspace: () => void
+  onReady?: () => void
+}) {
+  const [siteId, setSiteId] = useState<SiteId>('jezero')
+  const [options, setOptions] = useState<AtlasOptions>({
+    jezeroBasin: true,
+    jezeroArid: true,
+    apolloBare: true,
+    tychoProminence: true,
+  })
+  const [showCode, setShowCode] = useState(false)
+  const onReadyRef = useRef(onReady)
+  const notifiedReadyRef = useRef(false)
+  useEffect(() => {
+    onReadyRef.current = onReady
+  }, [onReady])
+  const signalInitialReady = useCallback(() => {
+    if (notifiedReadyRef.current) return
+    notifiedReadyRef.current = true
+    onReadyRef.current?.()
+  }, [])
+  const {
+    sectionRef,
+    canvasRef,
+    atlasEnv,
+    atlasError,
+    setAtlasError,
+    canvasReady,
+    setCanvasReady,
+    settledRendererRef,
+  } = useAtlasRenderer(assets, resources, scrollerRef, signalInitialReady)
+
+  const activeSite = SITES.find(s => s.id === siteId) ?? SITES[0]
+  const activeShader = useMemo(() => buildSiteShader(siteId, options), [siteId, options])
+  const peak = useAtlasScore(
+    atlasEnv,
+    activeShader,
+    settledRendererRef,
+    setCanvasReady,
+    setAtlasError,
+    signalInitialReady,
+  )
+
+  const handleLaunchClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+    event.preventDefault()
+    onOpenWorkspace()
+  }
+
+  return (
+    <section ref={sectionRef} className="atlas-section ed-grid" aria-label="Live planetary analogue map">
+      {/* Left rail · narrative, site index, live controls & readout (sticky beside the bleeding map) */}
+      <div className="atlas-rail">
+        <AtlasHeader activeSite={activeSite} siteId={siteId} setSiteId={setSiteId} />
+        <div className="atlas-console">
+          <AtlasCriteria
+            siteId={siteId}
+            options={options}
+            onChange={(option, active) =>
+              setOptions(previous => (previous[option] === active ? previous : { ...previous, [option]: active }))
+            }
+          />
+
+          <EdTooltip label="Peak analogue on Earth">
+            <div className="atlas-readout" aria-live="polite" aria-label="Peak match on Earth">
+              <Crosshair className="ed-icon atlas-peak-icon" size={15} strokeWidth={1.75} aria-hidden="true" />
+              {atlasError ? (
+                <span className="atlas-peak" data-state="error" role="alert">
+                  Scoring unavailable: {atlasError}
+                </span>
+              ) : peak ? (
+                <span className="atlas-peak">
+                  <CoordFlow lat={peak.latitude} lon={peak.longitude} />
+                </span>
+              ) : (
+                <span className="atlas-peak" data-state="pending">
+                  Scoring…
+                </span>
+              )}
+            </div>
+          </EdTooltip>
+
+          <a className="atlas-launch-link" href="/find" onClick={handleLaunchClick}>
+            <span>Open in workspace</span>
+            <ArrowUpRight className="atlas-launch-arrow" size={16} strokeWidth={1.8} aria-hidden="true" />
+          </a>
+        </div>
+      </div>
+
+      {/* Monumental Equal Earth plate · oversized and cropped by the right edge of the viewport */}
+      <AtlasFigure
+        canvasRef={canvasRef}
+        canvasReady={canvasReady}
+        activeSite={activeSite}
+        activeShader={activeShader}
+        showCode={showCode}
+        setShowCode={setShowCode}
+      />
+    </section>
+  )
+}
