@@ -1,0 +1,133 @@
+.variable-metadata {
+  position: relative;
+  z-index: 8;
+  min-width: 0;
+  color: #e9e4ed;
+  font: 13px/1.45 "DM Sans", system-ui, sans-serif;
+}
+
+.variable-metadata > summary {
+  width: fit-content;
+  padding: 9px 13px;
+  border: 1px solid #e2cce433;
+  border-radius: 0 0 8px 0;
+  background: #17131deF;
+  color: #f9eef7;
+  cursor: pointer;
+  list-style-position: inside;
+}
+
+.variable-metadata > summary:hover {
+  background: #292033;
+}
+
+.variable-metadata__panel {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  width: min(760px, calc(100vw - 28px));
+  max-height: min(76svh, 760px);
+  overflow: auto;
+  padding: 18px;
+  border: 1px solid #e2cce455;
+  border-radius: 0 12px 12px 12px;
+  background: #100d18f7;
+  box-shadow: 0 16px 50px #000a;
+  backdrop-filter: blur(18px);
+}
+
+.variable-metadata__header {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+.variable-metadata__header h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.variable-metadata__header p {
+  margin: 4px 0 0;
+  color: #c5bbcc;
+}
+
+.variable-metadata__bodies {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.variable-metadata__bodies button {
+  padding: 6px 10px;
+  border: 1px solid #e2cce455;
+  border-radius: 7px;
+  background: #211829;
+  color: #f9eef7;
+  cursor: pointer;
+}
+
+.variable-metadata__bodies button[aria-pressed="true"] {
+  border-color: #f2c6e7;
+  background: #49344e;
+}
+
+.variable-metadata__list {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.variable-metadata__list article {
+  padding: 12px;
+  border: 1px solid #e2cce433;
+  border-radius: 9px;
+  background: #ffffff05;
+}
+
+.variable-metadata__list h3 {
+  margin: 0 0 8px;
+  color: #f2c6e7;
+  font: 600 0.9rem/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.variable-metadata__list dl {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+
+.variable-metadata__list dl > div {
+  display: grid;
+  grid-template-columns: minmax(82px, 105px) minmax(0, 1fr);
+  gap: 9px;
+}
+
+.variable-metadata__list dt {
+  color: #c5bbcc;
+  font-weight: 600;
+}
+
+.variable-metadata__list dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.variable-metadata__list a {
+  color: #c6dcff;
+}
+
+.variable-metadata__error {
+  color: #ffb9c8;
+}
+
+@media (max-width: 600px) {
+  .variable-metadata__header {
+    display: grid;
+  }
+}

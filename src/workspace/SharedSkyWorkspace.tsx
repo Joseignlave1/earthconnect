@@ -31,6 +31,7 @@ import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 import { SkyScene, type SceneRun } from './sharedSkyScene.tsx'
 import type { PreviewControl } from './assistantToolHost.ts'
 import { useAssistantToolHost } from './useAssistantToolHost.ts'
+import VariableMetadataPanel from './VariableMetadataPanel'
 import './SharedSkyWorkspace.css'
 
 const WgslEditor = lazy(() => import('./WgslEditor'))
@@ -485,12 +486,15 @@ function usePlanetaryPrefetch(
 
 function ShaderWorkbench({
   onError,
+  assets,
   ...editor
 }: Omit<ComponentProps<typeof WgslEditor>, 'prelude' | 'label' | 'onStartError'> & {
+  assets: WorkspaceAssets
   onError: () => void
 }) {
   return (
     <section className="sky-workbench" aria-label="Earth score query">
+      <VariableMetadataPanel assets={assets} />
       <div className="sky-wgsl-panel">
         <ShaderEditorBoundary onError={onError}>
           <Suspense fallback={null}>
@@ -575,6 +579,7 @@ export default function SharedSkyWorkspace({
     <main className="shared-sky" data-with-editor="" data-workbench-failed={workbenchFailed ? '' : undefined}>
       <div ref={prewarmParking} aria-hidden="true" style={prewarmParkingStyle} />
       <ShaderWorkbench
+        assets={assets}
         onPreviewHosts={previewHosts.onPreviewHosts}
         onVisiblePreviews={updateVisiblePreviews}
         takePrewarmedHost={previewHosts.takePrewarmedHost}

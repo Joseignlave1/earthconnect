@@ -25,6 +25,11 @@ const ECP1_URLS: Record<BodyId, string> = {
 export type SampleMeasurement = PlanetaryShaderMeasurement & { sourceId?: string }
 export type SampleResult = { measurements: readonly SampleMeasurement[]; partial: boolean; cached: boolean }
 
+export async function planetaryLayerMetadata(assets: WorkspaceAssets, body: BodyId, signal: AbortSignal) {
+  const reader = await raceAbort(openLocalPack(assets, body), signal)
+  return reader.layers
+}
+
 const av1Decoders = new Map<number, Av1Height10Decoder>()
 const remoteReaders = new Map<BodyId, Promise<Ecp1PackReader>>()
 const assetReaders = new WeakMap<WorkspaceAssets, Map<BodyId, Promise<Ecp1PackReader>>>()
