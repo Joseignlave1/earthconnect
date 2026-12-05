@@ -31,6 +31,7 @@ import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 import { SkyScene, type SceneRun } from './sharedSkyScene.tsx'
 import type { PreviewControl } from './assistantToolHost.ts'
 import { useAssistantToolHost } from './useAssistantToolHost.ts'
+import LithologyFilter from './LithologyFilter'
 import './SharedSkyWorkspace.css'
 
 const WgslEditor = lazy(() => import('./WgslEditor'))
@@ -485,12 +486,15 @@ function usePlanetaryPrefetch(
 
 function ShaderWorkbench({
   onError,
+  onInsertLithologyFilter,
   ...editor
 }: Omit<ComponentProps<typeof WgslEditor>, 'prelude' | 'label' | 'onStartError'> & {
   onError: () => void
+  onInsertLithologyFilter: (wgsl: string) => void
 }) {
   return (
     <section className="sky-workbench" aria-label="Earth score query">
+      <LithologyFilter onInsert={onInsertLithologyFilter} />
       <div className="sky-wgsl-panel">
         <ShaderEditorBoundary onError={onError}>
           <Suspense fallback={null}>
@@ -582,6 +586,7 @@ export default function SharedSkyWorkspace({
         onAnalyzerReady={onAnalyzerReady}
         onLayoutReady={previewHosts.onLayoutReady}
         onError={() => setWorkbenchFailed(true)}
+        onInsertLithologyFilter={text => previews.insertPoint(activeFile, text)}
         modelFiles={editorFiles}
         readFileSource={readFileSource}
         activeFileId={activeFile}

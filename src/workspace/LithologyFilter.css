@@ -1,0 +1,35 @@
+.lithology-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #343434;
+  color: #c9d1d9;
+  font: 0.82rem/1.4 "DM Sans", system-ui, sans-serif;
+}
+
+.lithology-filter label {
+  font-weight: 600;
+}
+
+.shared-sky .lithology-filter select {
+  min-width: min(250px, 48vw);
+  min-height: 35px;
+  padding: 5px 30px 5px 9px;
+  border: 1px solid #343434;
+  border-radius: 7px;
+  background: #161616;
+  color: #f9eef7;
+  font: inherit;
+}
+
+.lithology-filter p {
+  flex-basis: 100%;
+  margin: 0;
+  color: #a8a8a8;
+}
+
+.lithology-filter code {
+  color: #f2c6e7;
+}
