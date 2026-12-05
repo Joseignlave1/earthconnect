@@ -31,6 +31,7 @@ import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 import { SkyScene, type SceneRun } from './sharedSkyScene.tsx'
 import type { PreviewControl } from './assistantToolHost.ts'
 import { useAssistantToolHost } from './useAssistantToolHost.ts'
+import ComparabilityPanel from './ComparabilityPanel'
 import './SharedSkyWorkspace.css'
 
 const WgslEditor = lazy(() => import('./WgslEditor'))
@@ -491,6 +492,9 @@ function ShaderWorkbench({
 }) {
   return (
     <section className="sky-workbench" aria-label="Earth score query">
+      <div className="sky-workbench-tools">
+        <ComparabilityPanel />
+      </div>
       <div className="sky-wgsl-panel">
         <ShaderEditorBoundary onError={onError}>
           <Suspense fallback={null}>

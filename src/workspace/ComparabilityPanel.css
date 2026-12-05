@@ -1,0 +1,141 @@
+.comparability-panel {
+  position: relative;
+  z-index: 8;
+  min-width: 0;
+  color: #e9e4ed;
+  font: 13px/1.45 "DM Sans", system-ui, sans-serif;
+}
+
+.comparability-panel > summary {
+  width: fit-content;
+  padding: 9px 13px;
+  border: 1px solid #e2cce433;
+  border-radius: 0 0 8px 0;
+  background: #17131def;
+  color: #f9eef7;
+  cursor: pointer;
+  list-style-position: inside;
+}
+
+.comparability-panel > summary:hover {
+  background: #292033;
+}
+
+.comparability-panel__content {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  width: min(980px, calc(100vw - 28px));
+  max-height: min(80svh, 820px);
+  overflow: auto;
+  padding: 18px;
+  border: 1px solid #e2cce455;
+  border-radius: 0 12px 12px 12px;
+  background: #100d18f7;
+  box-shadow: 0 16px 50px #000a;
+  backdrop-filter: blur(18px);
+}
+
+.comparability-panel__content h2,
+.comparability-panel__content h3 {
+  margin: 0 0 7px;
+}
+
+.comparability-panel__content header p,
+.comparability-panel__contextual > p {
+  margin: 0 0 12px;
+  color: #c5bbcc;
+}
+
+.comparability-panel__policy {
+  display: grid;
+  gap: 7px;
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comparability-panel__policy li {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+}
+
+.comparability-panel__badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.comparability-panel__badge--direct {
+  color: #9ce3bd;
+}
+
+.comparability-panel__badge--derived {
+  color: #a9d2ff;
+}
+
+.comparability-panel__badge--conceptual {
+  color: #f3cc8e;
+}
+
+.comparability-panel__direct-note {
+  margin: 12px 0;
+  color: #c5bbcc;
+}
+
+.comparability-panel__table-wrap {
+  overflow: auto;
+  border: 1px solid #e2cce433;
+  border-radius: 8px;
+}
+
+.comparability-panel__table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.comparability-panel__table-wrap th,
+.comparability-panel__table-wrap td {
+  padding: 9px;
+  border-bottom: 1px solid #e2cce422;
+  vertical-align: top;
+}
+
+.comparability-panel__table-wrap thead th {
+  position: sticky;
+  top: 0;
+  background: #211829;
+}
+
+.comparability-panel__table-wrap tbody th {
+  font-weight: 500;
+}
+
+.comparability-panel__table-wrap code,
+.comparability-panel__contextual code {
+  overflow-wrap: anywhere;
+  color: #f2c6e7;
+  font: 0.78rem/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.comparability-panel__contextual {
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid #e2cce433;
+  border-radius: 8px;
+}
+
+.comparability-panel__contextual > div {
+  display: grid;
+  gap: 5px;
+}
+
+.comparability-panel__contextual > div p {
+  margin: 0;
+}
