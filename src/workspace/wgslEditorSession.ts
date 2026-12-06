@@ -11,7 +11,13 @@ import {
 } from '@codingame/monaco-vscode-api/vscode/vs/platform/keybinding/common/keybindingsRegistry'
 import { registerShaderProjectActions } from './registerShaderProjectActions'
 import { mountShaderWorkbench, type PreviewHostsChanged, type ShaderWorkbench } from './shaderWorkbench'
-import { assembleShaderProject, selectShaderModule, type ShaderFile, type ShaderFileKind } from './shaderProject'
+import {
+  assembleShaderProject,
+  isBuiltInShaderFile,
+  selectShaderModule,
+  type ShaderFile,
+  type ShaderFileKind,
+} from './shaderProject'
 import { clearWgslMarkers, WgslEditorLanguage } from './wgslEditorLanguage'
 import { flushWgslLanguageChanges } from './wgslLanguageServer'
 import { wgslLanguageId as language } from './wgslTheme'
@@ -40,6 +46,7 @@ export type WgslEditorProps = {
   onCloseFile: (id: string) => boolean
   onNewFile: (kind: ShaderFileKind) => void
   onRenameFile: (id: string, name: string) => void
+  onDeleteFile?: (id: string) => boolean
   onReopenFile: (id: string) => void
   onToggleVim: () => void
   onChange: (fileId: string, source: string) => void
@@ -59,6 +66,7 @@ export type WgslEditorProps = {
 
 export type WorkbenchCommands = {
   showPreview: (fileId: string, options?: { preserveFocus?: boolean }) => Promise<void>
+  focusShader: (fileId: string) => Promise<void>
 }
 
 export type WgslEditorState = WgslEditorProps & Required<Pick<WgslEditorProps, 'prelude' | 'label' | 'analyzerEnabled'>>
@@ -209,6 +217,7 @@ export class WgslEditorSession {
       getActiveFileId: () => this.getProps().activeFileId,
       onNewFile: kind => this.getProps().onNewFile(kind),
       onRenameFile: (id, name) => this.getProps().onRenameFile(id, name),
+      onDeleteFile: id => this.getProps().onDeleteFile?.(id) ?? false,
       onReopenFile: id => this.getProps().onReopenFile(id),
       onToggleVim: () => this.getProps().onToggleVim(),
       onShowPreview: id => bench.showPreview(id),
@@ -229,7 +238,10 @@ export class WgslEditorSession {
     if (!this.controller.signal.aborted) {
       bench.renderVisibleEditors()
       this.workbenchReady = true
-      this.getProps().onWorkbench?.({ showPreview: (id, options) => bench.showPreview(id, options) })
+      this.getProps().onWorkbench?.({
+        showPreview: (id, options) => bench.showPreview(id, options),
+        focusShader: id => bench.focusShader(id),
+      })
       this.getProps().onLayoutReady()
       this.maybeStartAnalyzer()
     }
@@ -353,6 +365,7 @@ export class WgslEditorSession {
     this.projectActions?.update(
       this.getProps().vim,
       this.getProps().modelFiles.some(file => file.closed),
+      this.getProps().modelFiles.some(file => !isBuiltInShaderFile(file.id)),
     )
     const editors = new Set(this.workbench?.editors() ?? [])
     if (this.activeEditor) editors.add(this.activeEditor)

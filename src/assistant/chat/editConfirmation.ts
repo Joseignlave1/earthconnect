@@ -15,6 +15,14 @@ export function editConfirmation(
   host: AssistantToolHost,
   ownFiles: ReadonlySet<string>,
 ): EditConfirmation | undefined {
+  if (name === 'delete_shader') {
+    if (!host.deleteFile) return undefined
+    const checked = validateToolInput('delete_shader', input)
+    if (!checked.ok || ownFiles.has(checked.value.fileId)) return undefined
+    const file = host.listFiles().find(entry => entry.id === checked.value.fileId)
+    if (!file || file.id === 'score' || file.kind === 'example') return undefined
+    return { action: 'delete', fileName: file.name, edits: [] }
+  }
   if (name !== 'edit_shader') return undefined
   const checked = validateToolInput('edit_shader', input)
   if (!checked.ok || ownFiles.has(checked.value.fileId)) return undefined

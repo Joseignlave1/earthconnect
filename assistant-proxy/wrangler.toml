@@ -5,7 +5,7 @@ compatibility_date = "2026-09-10"
 # The API key is not here: set it with `wrangler secret put OPENAI_API_KEY` (deployed)
 # or in assistant-proxy/.dev.vars (local, git-ignored).
 [vars]
-OPENAI_MODEL = "gpt-5.4-mini"
+OPENAI_MODEL = "gpt-6.2-sol"
 REASONING_EFFORT = "low"
 MAX_OUTPUT_TOKENS = "4096"
 MAX_BODY_BYTES = "524288"
@@ -15,4 +15,4 @@ ALLOWED_ORIGINS = "https://earth-connect.pages.dev,http://localhost:5173,http://
 [[ratelimits]]
 name = "RATE_LIMITER"
 namespace_id = "1001"
-simple = { limit = 30, period = 60 }
+simple = { limit = 120, period = 60 }

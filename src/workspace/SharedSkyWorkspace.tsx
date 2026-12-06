@@ -19,8 +19,11 @@ import type { WgslDiagnostic } from './WgslEditor'
 import { helloWorldExample, helloWorldInitialView } from './helloWorldExample.ts'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources'
 import {
+  appendProjectFile,
+  closeProjectFile,
   createShaderProjectAutosave,
   defaultShaderSource,
+  removeProjectFile,
   resolveShaderFiles,
   shaderModuleId,
   shaderModulePrograms,
@@ -212,9 +215,9 @@ function useShaderProjectFiles(initialProject: ShaderProject, onProjectChange: W
     if (next !== project) updateProject(next, immediate)
   }
 
-  function createFile(name: string, kind: 'shader' | 'helper', source: string) {
+  function createFile(name: string, kind: 'shader' | 'helper', source: string, open = true) {
     const id = crypto.randomUUID()
-    updateProject({ activeFileId: id, files: [...currentProject.current.files, { id, name, source, kind }] })
+    updateProject(appendProjectFile(currentProject.current, { id, name, source, kind }, open))
     return id
   }
 
@@ -236,21 +239,22 @@ function useShaderProjectFiles(initialProject: ShaderProject, onProjectChange: W
   }
 
   function closeFile(id: string) {
-    const project = currentProject.current
-    const visible = project.files.filter(file => !file.closed)
-    const index = visible.findIndex(file => file.id === id)
-    if (index < 0) return false
-    const replacement = visible[index + 1] ?? visible[index - 1]
-    updateProject({
-      activeFileId: project.activeFileId === id && replacement ? replacement.id : project.activeFileId,
-      files: project.files.map(file => (file.id === id ? { ...file, closed: true } : file)),
-    })
+    const next = closeProjectFile(currentProject.current, id)
+    if (!next) return false
+    updateProject(next)
     return true
   }
 
   function renameFile(id: string, name: string) {
     const project = currentProject.current
     updateProject({ ...project, files: project.files.map(file => (file.id === id ? { ...file, name } : file)) })
+  }
+
+  function deleteFile(id: string) {
+    const next = removeProjectFile(currentProject.current, id)
+    if (!next) return false
+    updateProject(next)
+    return true
   }
 
   return {
@@ -265,6 +269,7 @@ function useShaderProjectFiles(initialProject: ShaderProject, onProjectChange: W
     addFile,
     closeFile,
     renameFile,
+    deleteFile,
     readProject: useCallback(() => currentProject.current, []),
     createFile,
   }
@@ -516,19 +521,7 @@ export default function SharedSkyWorkspace({
   const [workbenchFailed, setWorkbenchFailed] = useState(false)
   const [assistantHost, setAssistantHost] = useState<HTMLElement>()
   const projectFiles = useShaderProjectFiles(initialProject, onProjectChange)
-  const {
-    project,
-    shaderFiles,
-    editorFiles,
-    publishProject,
-    flushProject,
-    readFileSource,
-    changeShader,
-    showFile,
-    addFile,
-    closeFile,
-    renameFile,
-  } = projectFiles
+  const { project, shaderFiles, publishProject } = projectFiles
   const programFor = useMemo(() => shaderModulePrograms(shaderFiles), [shaderFiles])
   const { vim, toggleVim } = useEditorVim()
   const previews = useShaderPreviewState()
@@ -550,12 +543,21 @@ export default function SharedSkyWorkspace({
   )
 
   function runPreview(fileId: string) {
-    flushProject()
+    projectFiles.flushProject()
     previews.previewShader(fileId)
   }
 
+  function removeFile(id: string) {
+    const deleted = projectFiles.deleteFile(id)
+    if (deleted) previews.removePreviewState(id)
+    return deleted
+  }
+
   const shownPreviews = workbenchFailed ? [activeFile] : visiblePreviews
-  const assistant = useAssistantToolHost(projectFiles, { runPreview, visiblePreviews: shownPreviews, resources })
+  const assistant = useAssistantToolHost(
+    { ...projectFiles, deleteFile: removeFile },
+    { runPreview, visiblePreviews: shownPreviews, resources },
+  )
 
   function renderPreview(fileId: string) {
     return (
@@ -587,19 +589,20 @@ export default function SharedSkyWorkspace({
         onAnalyzerReady={onAnalyzerReady}
         onLayoutReady={previewHosts.onLayoutReady}
         onError={() => setWorkbenchFailed(true)}
-        modelFiles={editorFiles}
-        readFileSource={readFileSource}
+        modelFiles={projectFiles.editorFiles}
+        readFileSource={projectFiles.readFileSource}
         activeFileId={activeFile}
-        onChange={changeShader}
+        onChange={projectFiles.changeShader}
         diagnostics={previews.diagnostics}
-        onActiveFileChange={showFile}
-        onCloseFile={closeFile}
-        onNewFile={addFile}
-        onRenameFile={renameFile}
-        onReopenFile={showFile}
+        onActiveFileChange={projectFiles.showFile}
+        onCloseFile={projectFiles.closeFile}
+        onNewFile={projectFiles.addFile}
+        onRenameFile={projectFiles.renameFile}
+        onDeleteFile={removeFile}
+        onReopenFile={projectFiles.showFile}
         onToggleVim={toggleVim}
         vim={vim}
-        onSave={flushProject}
+        onSave={projectFiles.flushProject}
         onRun={runPreview}
         insertion={previews.insertion}
         onInserted={previews.clearInsertion}

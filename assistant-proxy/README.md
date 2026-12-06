@@ -13,14 +13,14 @@ the key itself. The Worker adds the key to each request, forwards it to OpenAI a
 
 ## How it is built
 
-| File | Role |
-| --- | --- |
-| [`src/index.ts`](src/index.ts) | Worker entry point. It holds only the default export, because Workers treat every named export of the main module as an entrypoint. |
-| [`src/proxy.ts`](src/proxy.ts) | Request handling. It checks the origin, applies the rate limit, reads the body up to a size limit, forwards the request and relays the answer. It also builds the JSON errors. |
-| [`src/openai.ts`](src/openai.ts) | Everything specific to OpenAI: which request fields are accepted, what the proxy fixes itself, and the upstream call. A different provider would get its own module like this one. |
-| [`src/cors.ts`](src/cors.ts) | Allowed origins, including the `https://*.domain` pattern, and the CORS headers. |
-| [`wrangler.toml`](wrangler.toml) | Worker name, non-secret settings and the rate limit binding. |
-| [`../tests/assistant-proxy.test.ts`](../tests/assistant-proxy.test.ts) | Tests with a fake OpenAI. They need neither network access nor Wrangler. |
+| File                                                                   | Role                                                                                                                                                                               |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`src/index.ts`](src/index.ts)                                         | Worker entry point. It holds only the default export, because Workers treat every named export of the main module as an entrypoint.                                                |
+| [`src/proxy.ts`](src/proxy.ts)                                         | Request handling. It checks the origin, applies the rate limit, reads the body up to a size limit, forwards the request and relays the answer. It also builds the JSON errors.     |
+| [`src/openai.ts`](src/openai.ts)                                       | Everything specific to OpenAI: which request fields are accepted, what the proxy fixes itself, and the upstream call. A different provider would get its own module like this one. |
+| [`src/cors.ts`](src/cors.ts)                                           | Allowed origins, including the `https://*.domain` pattern, and the CORS headers.                                                                                                   |
+| [`wrangler.toml`](wrangler.toml)                                       | Worker name, non-secret settings and the rate limit binding.                                                                                                                       |
+| [`../tests/assistant-proxy.test.ts`](../tests/assistant-proxy.test.ts) | Tests with a fake OpenAI. They need neither network access nor Wrangler.                                                                                                           |
 
 Decisions behind it:
 
@@ -58,15 +58,15 @@ The root `tsconfig.json` references [`tsconfig.json`](tsconfig.json), so `npx ts
   IP addresses, because users can share one, but the site has no signed-in users to key on instead.
 - **Errors** are JSON: `{ "error": { "code", "message" } }`, with CORS headers so the chat can read them.
 
-| Status | Code | When |
-| --- | --- | --- |
-| 400 | `invalid_request` / `invalid_json` | Refused field, tool or content; body is not JSON |
-| 403 | `origin_not_allowed` | Missing `Origin`, or an origin that is not allowed |
-| 404 / 405 | `not_found` / `method_not_allowed` | Other route; method other than POST/OPTIONS |
-| 413 / 415 | `payload_too_large` / `unsupported_media_type` | Body over `MAX_BODY_BYTES`; not JSON |
-| 429 | `rate_limited` | Rate limit exceeded (`Retry-After: 60`) |
-| 500 | `proxy_misconfigured` | No API key or model configured |
-| 502 | `upstream_auth_failed` / `upstream_unreachable` | OpenAI rejected the key; OpenAI unreachable |
+| Status    | Code                                            | When                                               |
+| --------- | ----------------------------------------------- | -------------------------------------------------- |
+| 400       | `invalid_request` / `invalid_json`              | Refused field, tool or content; body is not JSON   |
+| 403       | `origin_not_allowed`                            | Missing `Origin`, or an origin that is not allowed |
+| 404 / 405 | `not_found` / `method_not_allowed`              | Other route; method other than POST/OPTIONS        |
+| 413 / 415 | `payload_too_large` / `unsupported_media_type`  | Body over `MAX_BODY_BYTES`; not JSON               |
+| 429       | `rate_limited`                                  | Rate limit exceeded (`Retry-After: 60`)            |
+| 500       | `proxy_misconfigured`                           | No API key or model configured                     |
+| 502       | `upstream_auth_failed` / `upstream_unreachable` | OpenAI rejected the key; OpenAI unreachable        |
 
 Other OpenAI errors pass through with their status and body, such as an invalid tool schema, an unknown model,
 or OpenAI's own rate limit and quota.
@@ -76,13 +76,13 @@ or OpenAI's own rate limit and quota.
 Non-secret settings are in [`wrangler.toml`](wrangler.toml) under `[vars]`. Restart `proxy:dev`, or redeploy,
 after changing them.
 
-| Variable | Meaning |
-| --- | --- |
-| `OPENAI_MODEL` | Model for every request. Check OpenAI's model list before deploying. |
-| `REASONING_EFFORT` | Reasoning effort sent to the model; leave empty for models without reasoning |
-| `MAX_OUTPUT_TOKENS` | `max_output_tokens` for every request |
-| `MAX_BODY_BYTES` | Largest accepted request body |
-| `ALLOWED_ORIGINS` | Comma-separated origins; `https://*.example.dev` allows one subdomain level |
+| Variable            | Meaning                                                                      |
+| ------------------- | ---------------------------------------------------------------------------- |
+| `OPENAI_MODEL`      | Model for every request. Check OpenAI's model list before deploying.         |
+| `REASONING_EFFORT`  | Reasoning effort sent to the model; leave empty for models without reasoning |
+| `MAX_OUTPUT_TOKENS` | `max_output_tokens` for every request                                        |
+| `MAX_BODY_BYTES`    | Largest accepted request body                                                |
+| `ALLOWED_ORIGINS`   | Comma-separated origins; `https://*.example.dev` allows one subdomain level  |
 
 The rate limit is set by `[[ratelimits]]` in the same file (`limit` per `period`; the period is 10 or 60 seconds).
 `compatibility_date` is the newest that Wrangler 4.129.0 runs locally. Upgrade both together.
@@ -145,7 +145,8 @@ curl -s -w '\n' http://localhost:8787/v1/responses -H 'Origin: http://localhost:
 
 ```js
 const r = await fetch('http://localhost:8787/v1/responses', {
-  method: 'POST', credentials: 'omit',
+  method: 'POST',
+  credentials: 'omit',
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify({ input: 'Say hello in five words.', stream: true }),
 })
@@ -159,15 +160,15 @@ It prints `200`, then the events. A CORS problem appears as a red error instead.
 
 ### Troubleshooting
 
-| You see | Meaning | Fix |
-| --- | --- | --- |
-| `upstream_auth_failed` (502) | OpenAI rejected the key | Check `.dev.vars` and restart `proxy:dev` |
-| `insufficient_quota` (429, from OpenAI) | The organization has no credit | Add credit under Billing |
-| A `model` error (400 or 404, from OpenAI) | Unknown model, or no access to it | Change `OPENAI_MODEL` and restart |
-| `rate_limited` (429) | More than 30 requests in a minute | Wait a minute |
-| `origin_not_allowed` (403) on a request that should work | No `Origin` header | Add `-H 'Origin: http://localhost:5173'` |
-| `proxy_misconfigured` (500) | No key loaded | Create `.dev.vars` next to `wrangler.toml` and restart |
-| `Address already in use` | Port 8787 is taken | Stop the other session, or `npm run proxy:dev -- --port 8788` |
+| You see                                                  | Meaning                            | Fix                                                           |
+| -------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------- |
+| `upstream_auth_failed` (502)                             | OpenAI rejected the key            | Check `.dev.vars` and restart `proxy:dev`                     |
+| `insufficient_quota` (429, from OpenAI)                  | The organization has no credit     | Add credit under Billing                                      |
+| A `model` error (400 or 404, from OpenAI)                | Unknown model, or no access to it  | Change `OPENAI_MODEL` and restart                             |
+| `rate_limited` (429)                                     | More than 120 requests in a minute | Wait a minute                                                 |
+| `origin_not_allowed` (403) on a request that should work | No `Origin` header                 | Add `-H 'Origin: http://localhost:5173'`                      |
+| `proxy_misconfigured` (500)                              | No key loaded                      | Create `.dev.vars` next to `wrangler.toml` and restart        |
+| `Address already in use`                                 | Port 8787 is taken                 | Stop the other session, or `npm run proxy:dev -- --port 8788` |
 
 ## Deploying to Cloudflare
 
@@ -198,9 +199,11 @@ Then point the site at the Worker:
 
 1. Add a committed `.env.pages` file at the repository root. It is read by `npm run build:pages`, which runs Vite
    in `pages` mode. The URL is not secret.
+
    ```
    VITE_ASSISTANT_PROXY_URL=https://earth-connect-assistant.<account>.workers.dev
    ```
+
    The chat reads this variable once the model loop (T-06) is in place. Until then it has no effect.
 2. Build and deploy the site as usual: `npm run build:pages`, then `wrangler pages deploy` (see the root README).
    Deploy the Worker first, so its URL is known.
@@ -216,9 +219,9 @@ grep -r "sk-" dist-pages   # must print nothing: no key in the site's build
 
 ### Maintenance
 
-| Task | Command (from `assistant-proxy/`) |
-| --- | --- |
-| Publish code or `wrangler.toml` changes | `npx wrangler@4.129.0 deploy` |
-| Replace the key | `npx wrangler@4.129.0 secret put OPENAI_API_KEY`, then revoke the old key in OpenAI |
-| Watch live requests and errors | `npx wrangler@4.129.0 tail` |
-| Go back to the previous version | `npx wrangler@4.129.0 rollback` |
+| Task                                    | Command (from `assistant-proxy/`)                                                   |
+| --------------------------------------- | ----------------------------------------------------------------------------------- |
+| Publish code or `wrangler.toml` changes | `npx wrangler@4.129.0 deploy`                                                       |
+| Replace the key                         | `npx wrangler@4.129.0 secret put OPENAI_API_KEY`, then revoke the old key in OpenAI |
+| Watch live requests and errors          | `npx wrangler@4.129.0 tail`                                                         |
+| Go back to the previous version         | `npx wrangler@4.129.0 rollback`                                                     |

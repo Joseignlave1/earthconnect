@@ -86,16 +86,27 @@ export function loadSavedEditorLayout(
   return undefined
 }
 
+export function saveEditorLayout(snapshot: SavedEditorLayout, onlyIfPresent = false) {
+  try {
+    if (onlyIfPresent && localStorage.getItem(EDITOR_LAYOUT_KEY) === null) return
+    localStorage.setItem(EDITOR_LAYOUT_KEY, JSON.stringify(snapshot))
+  } catch {
+    /* Storage may be unavailable. */
+  }
+}
+
 export function initialPreviewFileId(files: readonly { id: string }[], activeFileId: string): string | undefined {
   const valid = new Set(files.map(file => file.id))
+  const fallback = valid.has(activeFileId) ? activeFileId : undefined
   const saved = loadSavedEditorLayout(activeFileId)
-  if (!saved) return valid.has(activeFileId) ? activeFileId : undefined
-  if (saved.addPreview) return valid.has(activeFileId) ? activeFileId : undefined
+  if (!saved || saved.addPreview) return fallback
+  let hadPreview = false
   for (const group of saved.snapshot.groups) {
+    if (group.tabs.some(isPreviewTab)) hadPreview = true
     if (isPreviewTab(group.active) && valid.has(group.active.previewFileId)) {
       return group.active.previewFileId
     }
   }
-  // Saved layout explicitly exists with no active preview tab; don't prewarm one.
-  return undefined
+  // If the saved layout had previews for deleted files, prewarm the fallback preview; if it had none, respect that.
+  return hadPreview ? fallback : undefined
 }

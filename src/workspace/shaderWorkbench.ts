@@ -23,9 +23,10 @@ import { editor, Uri } from 'monaco-editor'
 import { settleBestEffort } from '../bestEffort.ts'
 import { AssistantChatHost, AssistantChatInput, findAssistant, openAssistant } from './assistantChatEditor'
 import {
-  EDITOR_LAYOUT_KEY as layoutKey,
   isAssistantTab,
+  isPreviewTab,
   loadSavedEditorLayout,
+  saveEditorLayout,
   type LayoutTab,
   type SavedEditorLayout,
 } from './shaderLayout'
@@ -66,15 +67,6 @@ let syncQueue: Promise<void | undefined> = Promise.resolve()
 let layoutRestored = false
 
 type EditorLayout = Omit<SavedEditorLayout, 'layout'> & { layout: EditorGroupLayout }
-
-function loadLayout(activeFileId: string): { snapshot: EditorLayout; addPreview: boolean } | undefined {
-  const saved = loadSavedEditorLayout(activeFileId)
-  if (!saved) return undefined
-  return {
-    snapshot: saved.snapshot as unknown as EditorLayout,
-    addPreview: saved.addPreview,
-  }
-}
 
 export function getFileId(resource: Uri | undefined) {
   return resource && filesByResource.get(resource.toString())?.id
@@ -230,31 +222,30 @@ class ShaderWorkbenchSession {
     return isCodeEditor(control) && this.host.contains(control.getContainerDomNode()) ? control : undefined
   }
 
-  private saveLayout = () => {
+  private saveLayout = (event?: Event) => {
     if (this.disposed || this.syncing || !layoutRestored) return
     const part = this.groups.mainPart
     const ordered = part.getGroups(GroupsOrder.GRID_APPEARANCE)
-    function layoutTab(input: IEditorGroup['activeEditor']): LayoutTab | undefined {
-      if (input instanceof ShaderPreviewInput) return { previewFileId: input.fileId }
-      if (input instanceof AssistantChatInput) return { assistant: true }
-      return getFileId(input?.resource)
-    }
-    const snapshot: EditorLayout = {
-      layout: part.getLayout(),
-      groups: ordered.map(group => ({
-        tabs: group.editors.flatMap(input => {
-          const tab = layoutTab(input)
-          return tab === undefined ? [] : [tab]
-        }),
-        active: layoutTab(group.activeEditor),
-      })),
-      activeGroup: ordered.indexOf(part.activeGroup),
-    }
-    try {
-      localStorage.setItem(layoutKey, JSON.stringify(snapshot))
-    } catch {
-      /* Storage may be unavailable. */
-    }
+    const layoutTab = (input: IEditorGroup['activeEditor']): LayoutTab | undefined =>
+      input instanceof ShaderPreviewInput
+        ? { previewFileId: input.fileId }
+        : input instanceof AssistantChatInput
+          ? { assistant: true }
+          : getFileId(input?.resource)
+    saveEditorLayout(
+      {
+        layout: part.getLayout() as SavedEditorLayout['layout'],
+        groups: ordered.map(group => ({
+          tabs: group.editors.flatMap(input => {
+            const tab = layoutTab(input)
+            return tab === undefined ? [] : [tab]
+          }),
+          active: layoutTab(group.activeEditor),
+        })),
+        activeGroup: ordered.indexOf(part.activeGroup),
+      },
+      event?.type === 'pagehide',
+    )
   }
 
   private scheduleUpdate = () => {
@@ -400,12 +391,20 @@ class ShaderWorkbenchSession {
       if (this.disposed) return
 
       const firstLayout = !layoutRestored
-      const saved = firstLayout ? loadLayout(activeFileId) : undefined
-      if (saved) await this.restoreLayout(saved.snapshot, openIds)
+      const saved = firstLayout ? loadSavedEditorLayout(activeFileId) : undefined
+      const savedHadPreview = Boolean(saved?.snapshot.groups.some(group => group.tabs.some(isPreviewTab)))
+      if (saved) await this.restoreLayout(saved.snapshot as unknown as EditorLayout, openIds)
       if (this.disposed) return
       await this.syncSourceTabs(openFileIds, openIds, activeFileId, firstLayout, selectionChanged)
       if (this.disposed) return
-      if ((firstLayout && (saved?.addPreview ?? true)) || this.orderedGroups().every(group => group.isEmpty)) {
+      const hasOpenPreview = this.orderedGroups().some(group =>
+        group.editors.some(input => input instanceof ShaderPreviewInput),
+      )
+      if (
+        (firstLayout && (saved?.addPreview ?? true)) ||
+        (savedHadPreview && !hasOpenPreview) ||
+        this.orderedGroups().every(group => group.isEmpty)
+      ) {
         await this.openDefaultPreview(activeFileId, firstLayout && !saved)
       }
       layoutRestored = true
@@ -519,6 +518,18 @@ class ShaderWorkbenchSession {
     }
   }
 
+  private sourceTargetGroup() {
+    const activeGroup = this.groups.activeGroup
+    const ordered = this.orderedGroups()
+    const existingSource = ordered.find(group => group.editors.some(input => getFileId(input.resource)))
+    if (existingSource) return existingSource
+    if (!(activeGroup.activeEditor instanceof AssistantChatInput)) return activeGroup
+    const main = this.groups.mainPart
+    const other = ordered.find(group => group !== activeGroup && !(group.activeEditor instanceof AssistantChatInput))
+    if (other) return main.addGroup(other, GroupDirection.DOWN)
+    return main.addGroup(activeGroup, this.host.clientWidth >= 760 ? GroupDirection.RIGHT : GroupDirection.DOWN)
+  }
+
   private async syncSourceTabs(
     openFileIds: readonly string[],
     openIds: ReadonlySet<string>,
@@ -528,15 +539,19 @@ class ShaderWorkbenchSession {
   ) {
     const activeGroup = this.groups.activeGroup
     const previewActive = isAuxiliary(activeGroup.activeEditor)
-    const target = previewActive
-      ? (this.orderedGroups().find(group => group.editors.some(input => getFileId(input.resource))) ?? activeGroup)
-      : activeGroup
+    const missingOpen = openFileIds.some(id => {
+      const entry = filesById.get(id)
+      return Boolean(entry && !this.groups.groups.some(group => group.findEditors(entry.resource).length > 0))
+    })
+    const target =
+      missingOpen || (openIds.has(activeFileId) && selectionChanged) ? this.sourceTargetGroup() : activeGroup
     let openedActiveFile = false
     for (const id of openFileIds) {
       const entry = filesById.get(id)
       if (!entry || this.groups.groups.some(group => group.findEditors(entry.resource).length > 0)) continue
       const affinity = this.sourceGroupIds.get(id)
-      const destination = (affinity === undefined ? undefined : this.groups.mainPart.getGroup(affinity)) ?? target
+      const previous = affinity === undefined ? undefined : this.groups.mainPart.getGroup(affinity)
+      const destination = previous && !(previous.activeEditor instanceof AssistantChatInput) ? previous : target
       await this.open(id, destination, true)
       if (id === activeFileId) openedActiveFile = true
     }
@@ -552,13 +567,15 @@ class ShaderWorkbenchSession {
 
   private async openDefaultPreview(activeFileId: string, freshLayout: boolean) {
     const priorGroup = this.groups.activeGroup
-    const previewGroup = priorGroup.isEmpty ? priorGroup : this.addPreviewGroup(priorGroup)
+    if (freshLayout && priorGroup.isEmpty) await openAssistant(priorGroup)
+    const emptyGroup = this.orderedGroups().find(group => group.isEmpty)
+    const previewGroup = emptyGroup ?? (priorGroup.isEmpty ? priorGroup : this.addPreviewGroup(priorGroup))
     const width = this.host.clientWidth
     if (freshLayout && width >= 760 && previewGroup !== priorGroup) {
-      const shaderShare = Math.min(0.4, 680 / width)
+      const leftShare = Math.min(0.4, 680 / width)
       this.groups.mainPart.applyLayout({
         orientation: GroupOrientation.HORIZONTAL,
-        groups: [{ size: shaderShare }, { size: 1 - shaderShare }],
+        groups: [{ size: leftShare }, { size: 1 - leftShare }],
       })
     }
     await this.openPreview(activeFileId, previewGroup)
@@ -622,11 +639,16 @@ class ShaderWorkbenchSession {
     }
   }
 
-  private async focusShader(fileId: string) {
-    await syncQueue
-    if (this.disposed) return
-    await this.activateShader(fileId, this.groups.activeGroup)
-    this.activeEditor()?.focus()
+  private focusShader(fileId: string) {
+    const pending = syncQueue.then(async () => {
+      if (this.disposed) return
+      const entry = filesById.get(fileId)
+      const existing = entry && this.orderedGroups().find(group => group.findEditors(entry.resource).length > 0)
+      await this.activateShader(fileId, existing ?? this.sourceTargetGroup())
+      this.activeEditor()?.focus()
+    })
+    syncQueue = settleBestEffort(pending)
+    return pending
   }
 
   private async showAssistant() {

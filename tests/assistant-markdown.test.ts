@@ -130,3 +130,55 @@ test('a real reply: bold label with a nested numbered list of places', () => {
     { type: 'paragraph', children: [text('Want place names?')] },
   ])
 })
+
+test('pipe tables parse headers, alignments, escaped pipes and inline formatting', () => {
+  const reply = [
+    '| Rank | Region | Score |',
+    '|---:|---|---:|',
+    '| 1 | **Western Sahara** | `0.964` |',
+    '| 2 | Atacama \\| Chile | 0.951 |',
+  ].join('\n')
+  assert.deepEqual(parseMarkdown(reply), [
+    {
+      type: 'table',
+      align: ['right', undefined, 'right'],
+      head: [[text('Rank')], [text('Region')], [text('Score')]],
+      rows: [
+        [[text('1')], [{ type: 'strong', children: [text('Western Sahara')] }], [{ type: 'code', text: '0.964' }]],
+        [[text('2')], [text('Atacama | Chile')], [text('0.951')]],
+      ],
+    },
+  ])
+})
+
+test('location links parse valid earth/moon/mars coordinates and reject invalid targets', () => {
+  assert.deepEqual(parseInline('Compare [Jezero](loc:mars,18.44,77.45) with [**Atacama**](loc:earth,-23.45,-69.12).'), [
+    text('Compare '),
+    {
+      type: 'location',
+      location: { body: 'mars', latitude: 18.44, longitude: 77.45 },
+      children: [text('Jezero')],
+    },
+    text(' with '),
+    {
+      type: 'location',
+      location: { body: 'earth', latitude: -23.45, longitude: -69.12 },
+      children: [{ type: 'strong', children: [text('Atacama')] }],
+    },
+    text('.'),
+  ])
+  assert.deepEqual(parseInline('[Bad lat](loc:moon,95,0) [Bad body](loc:venus,1,2) [JS](javascript:alert(1))'), [
+    text('Bad lat Bad body JS'),
+  ])
+})
+
+test('shader file links parse safe filenames and ids and reject traversal', () => {
+  assert.deepEqual(parseInline('Inspect [jezero.wgsl](file:jezero.wgsl) or [score](file:score).'), [
+    text('Inspect '),
+    { type: 'file', file: { ref: 'jezero.wgsl' }, children: [text('jezero.wgsl')] },
+    text(' or '),
+    { type: 'file', file: { ref: 'score' }, children: [text('score')] },
+    text('.'),
+  ])
+  assert.deepEqual(parseInline('[Up](file:../secret.wgsl) [Path](file:/etc/passwd)'), [text('Up Path')])
+})

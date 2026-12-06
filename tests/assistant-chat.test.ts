@@ -55,10 +55,11 @@ test('send records the user message and streams the reply into one text part', a
 })
 
 test('tool calls appear between text parts and record their outcome', async () => {
-  const store = createChatStore(async ({ appendText, startTool, finishTool }) => {
+  const store = createChatStore(async ({ appendText, startTool, setToolInput, finishTool }) => {
     appendText('Running.')
     startTool('call-1', 'run_shader')
-    finishTool('call-1', true, 'best 0.998')
+    setToolInput?.('call-1', { fileId: 'score' })
+    finishTool('call-1', true, 'best 0.998', { ok: true, data: { best: 0.998 } })
     startTool('call-2', 'rank_regions')
     finishTool('call-2', false, 'NOT_AVAILABLE')
     appendText('Done.')
@@ -68,7 +69,15 @@ test('tool calls appear between text parts and record their outcome', async () =
   assert.equal(reply?.role, 'assistant')
   assert.deepEqual(reply?.role === 'assistant' && reply.parts, [
     { kind: 'text', text: 'Running.' },
-    { kind: 'tool', callId: 'call-1', name: 'run_shader', status: 'ok', detail: 'best 0.998' },
+    {
+      kind: 'tool',
+      callId: 'call-1',
+      name: 'run_shader',
+      status: 'ok',
+      detail: 'best 0.998',
+      input: { fileId: 'score' },
+      output: { ok: true, data: { best: 0.998 } },
+    },
     { kind: 'tool', callId: 'call-2', name: 'rank_regions', status: 'error', detail: 'NOT_AVAILABLE' },
     { kind: 'text', text: 'Done.' },
   ])
@@ -178,6 +187,29 @@ test('a saved layout keeps the assistant tab and its group', () => {
   })
 })
 
+test('a saved layout whose preview file was deleted falls back to prewarming the active file', () => {
+  const saved = {
+    layout: { orientation: 0, groups: [{ size: 0.4 }, { size: 0.6 }] },
+    groups: [
+      { tabs: [{ assistant: true }], active: { assistant: true } },
+      { tabs: [{ previewFileId: 'deleted-custom' }], active: { previewFileId: 'deleted-custom' } },
+    ],
+    activeGroup: 0,
+  }
+  withStorage(saved, () => {
+    assert.equal(initialPreviewFileId([{ id: 'score' }, { id: 'hello-world' }], 'hello-world'), 'hello-world')
+  })
+
+  const noPreview = {
+    layout: { orientation: 0, groups: [{ size: 1 }] },
+    groups: [{ tabs: [{ assistant: true }], active: { assistant: true } }],
+    activeGroup: 0,
+  }
+  withStorage(noPreview, () => {
+    assert.equal(initialPreviewFileId([{ id: 'score' }, { id: 'hello-world' }], 'hello-world'), undefined)
+  })
+})
+
 test('a saved layout with an unknown tab shape is ignored', () => {
   const saved = {
     layout: { orientation: 0, groups: [{}] },
@@ -240,4 +272,23 @@ test('stopping or clearing answers a pending approval with skip', async () => {
     }
     assert.equal(await turns[0].confirm('call-2', { fileName: 'x', edits: [] }), 'skip', 'a dead turn never asks')
   }
+})
+
+test('clearing synchronously from a subscriber when entering awaiting settles confirm cleanly', async () => {
+  const { turns, done, responder } = controlledResponder()
+  const store = createChatStore(responder)
+  const sending = store.send('edit my file')
+  const [turn] = turns
+  turn.startTool('call-1', 'edit_shader')
+  const unsubscribe = store.subscribe(() => {
+    const reply = store.getSnapshot().messages.at(-1)
+    if (reply?.role === 'assistant' && reply.parts.some(part => part.kind === 'tool' && part.status === 'awaiting')) {
+      store.clear()
+    }
+  })
+  const approval = await turn.confirm('call-1', { fileName: 'score.wgsl', edits: [] })
+  unsubscribe()
+  assert.equal(approval, 'skip')
+  done.resolve()
+  await sending
 })

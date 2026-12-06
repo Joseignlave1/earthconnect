@@ -42,6 +42,10 @@ export function useEarthWorkspace(
     [],
   )
   const focus = useCallback<Commands['focus']>(body => commands.current?.focus(body), [])
+  const focusLocation = useCallback<Commands['focusLocation']>(
+    (body, latitude, longitude) => commands.current?.focusLocation(body, latitude, longitude),
+    [],
+  )
   const runShader = useCallback<Commands['runShader']>(source => commands.current?.runShader(source), [])
   const cancelShader = useCallback(() => commands.current?.cancelShader() ?? false, [])
   const topSites = useCallback<Commands['topSites']>(limit => commands.current?.topSites(limit) ?? null, [])
@@ -100,6 +104,7 @@ export function useEarthWorkspace(
     retry,
     setProjection,
     focus,
+    focusLocation,
     runShader,
     cancelShader,
     topSites,

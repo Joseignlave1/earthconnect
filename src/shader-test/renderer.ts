@@ -140,6 +140,10 @@ export class SurfaceRenderer {
     this.state.view.focusSolarBody(focus)
   }
 
+  focusLocation(body: 'earth' | 'moon' | 'mars', latitude: number, longitude: number) {
+    this.state.view.focusLocation(body, latitude, longitude)
+  }
+
   setSourcePoint(body: SourceBody, point: SourcePoint) {
     this.state.picking.setSourcePoint(body, point)
   }

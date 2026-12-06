@@ -1,5 +1,11 @@
 import { corsHeaders, isAllowedOrigin, parseAllowedOrigins, preflightHeaders } from './cors.ts'
-import { buildResponsesBody, forwardToOpenAI } from './openai.ts'
+import {
+  buildCompactBody,
+  buildResponsesBody,
+  forwardToOpenAI,
+  OPENAI_COMPACT_URL,
+  OPENAI_RESPONSES_URL,
+} from './openai.ts'
 
 /**
  * Earth Connect assistant proxy: keeps the model provider's API key off the frontend (RNF-14) and forwards the
@@ -19,6 +25,7 @@ export type Env = {
 }
 
 export const RESPONSES_ROUTE = '/v1/responses'
+export const COMPACT_ROUTE = '/v1/responses/compact'
 const DEFAULT_MAX_BODY_BYTES = 512 * 1024
 const DEFAULT_MAX_OUTPUT_TOKENS = 4096
 
@@ -91,7 +98,13 @@ function relay(upstream: Response, cors: Record<string, string>) {
   return new Response(upstream.body, { status: upstream.status, headers })
 }
 
-async function proxyResponses(request: Request, env: Env, cors: Record<string, string>, upstreamFetch: typeof fetch) {
+async function proxyOpenAI(
+  pathname: typeof RESPONSES_ROUTE | typeof COMPACT_ROUTE,
+  request: Request,
+  env: Env,
+  cors: Record<string, string>,
+  upstreamFetch: typeof fetch,
+) {
   if (!env.OPENAI_API_KEY || !env.OPENAI_MODEL) {
     return failure(500, 'proxy_misconfigured', 'The proxy has no API key or model configured.', cors)
   }
@@ -103,14 +116,21 @@ async function proxyResponses(request: Request, env: Env, cors: Record<string, s
   }
   const json = await readJson(request, positiveInteger(env.MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES), cors)
   if (json.response) return json.response
-  const checked = buildResponsesBody(json.value, {
-    model: env.OPENAI_MODEL,
-    maxOutputTokens: positiveInteger(env.MAX_OUTPUT_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS),
-    reasoningEffort: env.REASONING_EFFORT || undefined,
-  })
+  const isCompact = pathname === COMPACT_ROUTE
+  const checked = isCompact
+    ? buildCompactBody(json.value, { model: env.OPENAI_MODEL })
+    : buildResponsesBody(json.value, {
+        model: env.OPENAI_MODEL,
+        maxOutputTokens: positiveInteger(env.MAX_OUTPUT_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS),
+        reasoningEffort: env.REASONING_EFFORT || undefined,
+      })
   if (!checked.ok) return failure(400, 'invalid_request', checked.message, cors)
+  const upstreamUrl = isCompact ? OPENAI_COMPACT_URL : OPENAI_RESPONSES_URL
   try {
-    return relay(await forwardToOpenAI(checked.body, env.OPENAI_API_KEY, upstreamFetch, request.signal), cors)
+    return relay(
+      await forwardToOpenAI(checked.body, env.OPENAI_API_KEY, upstreamFetch, request.signal, upstreamUrl),
+      cors,
+    )
   } catch {
     return failure(502, 'upstream_unreachable', 'The model provider could not be reached.', cors)
   }
@@ -125,10 +145,13 @@ export async function handleRequest(request: Request, env: Env, upstreamFetch: t
     return failure(403, 'origin_not_allowed', 'This origin may not use the assistant proxy.')
   }
   const cors = corsHeaders(origin)
-  if (new URL(request.url).pathname !== RESPONSES_ROUTE) return failure(404, 'not_found', 'Unknown route.', cors)
+  const { pathname } = new URL(request.url)
+  if (pathname !== RESPONSES_ROUTE && pathname !== COMPACT_ROUTE) {
+    return failure(404, 'not_found', 'Unknown route.', cors)
+  }
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: preflightHeaders(origin) })
   if (request.method !== 'POST') {
     return failure(405, 'method_not_allowed', 'Use POST.', { ...cors, allow: 'POST, OPTIONS' })
   }
-  return proxyResponses(request, env, cors, upstreamFetch)
+  return proxyOpenAI(pathname, request, env, cors, upstreamFetch)
 }

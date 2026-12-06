@@ -21,7 +21,7 @@ const { WorkspaceToolHost, summarizeScores } = await import('../src/workspace/as
 const { dispatchTool } = await import('../src/assistant/tools/dispatch.ts')
 const { sourceVersion } = await import('../src/assistant/tools/patch.ts')
 const { ScoreDistribution } = await import('../src/shader-test/score-style.ts')
-const { assembleShaderProject, resolveShaderFiles, selectShaderModule } = await import(
+const { assembleShaderProject, removeProjectFile, resolveShaderFiles, selectShaderModule } = await import(
   '../src/workspace/shaderProject.ts'
 )
 const { DEFAULT_SCORE_SHADER } = await import('../src/earth-score/custom-shader.ts')
@@ -99,6 +99,12 @@ function workspace() {
     createFile(name, kind: FileKind, source) {
       project = { activeFileId: name, files: [...project.files, { id: name, name, kind, source }] }
       return name
+    },
+    deleteFile(fileId) {
+      const next = removeProjectFile(project, fileId)
+      if (!next) return false
+      project = next
+      return true
     },
     openFile: fileId => void (project = { ...project, activeFileId: fileId }),
     previews: () => previews,
@@ -322,4 +328,23 @@ test('empty score maps summarize as zeros', () => {
     quantiles: { p50: 0, p90: 0, p99: 0, p999: 0 },
     cellsAtLeast: { '0.5': 0, '0.8': 0, '0.9': 0 },
   })
+})
+
+test('delete_shader removes custom files and refuses built-in or missing files', async () => {
+  const { host, project } = workspace()
+  const builtIn = await dispatchTool(host, 'delete_shader', { fileId: 'score' })
+  assert.equal(!builtIn.ok && builtIn.error.code, 'INVALID_ARGUMENTS')
+
+  const example = await dispatchTool(host, 'delete_shader', { fileId: 'example-hello-world' })
+  assert.equal(!example.ok && example.error.code, 'INVALID_ARGUMENTS')
+
+  const missing = await dispatchTool(host, 'delete_shader', { fileId: 'nope' })
+  assert.equal(!missing.ok && missing.error.code, 'FILE_NOT_FOUND')
+
+  const removed = await dispatchTool(host, 'delete_shader', { fileId: 'alt' })
+  assert.deepEqual(removed, { ok: true, data: { fileId: 'alt', name: 'alt.wgsl' } })
+  assert.equal(
+    project().files.some(file => file.id === 'alt'),
+    false,
+  )
 })

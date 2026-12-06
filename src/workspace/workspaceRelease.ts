@@ -256,7 +256,11 @@ function releaseSource(release: Release, lifetime: AbortSignal) {
     if (!pending) {
       const url = `${import.meta.env.BASE_URL}${path}`
       pending = settleBestEffort(
-        fetch(url, { method: 'HEAD', cache: 'no-store' }).then(res => (res.ok ? url : undefined)),
+        fetch(url, { method: 'HEAD', cache: 'no-store' }).then(res => {
+          // Vite's SPA fallback answers missing public/textures/* paths with 200 text/html.
+          const type = res.headers.get('content-type')?.toLowerCase() ?? ''
+          return res.ok && !type.includes('text/html') ? url : undefined
+        }),
       )
       localDevUrlCache.set(path, pending)
     }

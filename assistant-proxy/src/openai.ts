@@ -4,6 +4,7 @@
  */
 
 export const OPENAI_RESPONSES_URL = 'https://api.openai.com/v1/responses'
+export const OPENAI_COMPACT_URL = 'https://api.openai.com/v1/responses/compact'
 
 export type OpenAIConfig = {
   apiKey: string
@@ -19,7 +20,14 @@ type FieldCheck = (value: unknown) => string | undefined
 
 const MAX_TOOLS = 32
 const TOOL_KEYS = new Set(['type', 'name', 'description', 'parameters', 'strict'])
-const ITEM_TYPES = new Set(['message', 'function_call', 'function_call_output', 'reasoning', 'item_reference'])
+const ITEM_TYPES = new Set([
+  'message',
+  'function_call',
+  'function_call_output',
+  'reasoning',
+  'compaction',
+  'item_reference',
+])
 // Text only: images, files and audio cost far more and the chat never sends them.
 const CONTENT_TYPES = new Set(['input_text', 'output_text', 'refusal'])
 const INCLUDE_VALUES = new Set(['reasoning.encrypted_content'])
@@ -101,27 +109,46 @@ const FIELD_CHECKS: Record<string, FieldCheck> = {
   include: checkInclude,
 }
 
-/** Check the chat's request and add what the proxy decides: model, output cap, reasoning effort and storage. */
-export function buildResponsesBody(raw: unknown, config: Omit<OpenAIConfig, 'apiKey'>): BodyCheck {
+/** The fields the compact endpoint accepts from the chat. */
+const COMPACT_FIELD_CHECKS: Record<string, FieldCheck> = {
+  input: checkInput,
+  instructions: isString,
+}
+
+function checkFields(raw: unknown, checks: Record<string, FieldCheck>): BodyCheck {
   if (!isObject(raw)) return { ok: false, message: 'The request body must be a JSON object.' }
   if (raw.input === undefined) return { ok: false, message: 'Field "input" is required.' }
   for (const [field, value] of Object.entries(raw)) {
-    const check = FIELD_CHECKS[field]
+    const check = checks[field]
     if (!check) return { ok: false, message: `Field "${field}" is not accepted by this proxy.` }
     const problem = check(value)
     if (problem) return { ok: false, message: `Field "${field}": ${problem}.` }
   }
+  return { ok: true, body: raw }
+}
+
+/** Check the chat's request and add what the proxy decides: model, output cap, reasoning effort and storage. */
+export function buildResponsesBody(raw: unknown, config: Omit<OpenAIConfig, 'apiKey'>): BodyCheck {
+  const checked = checkFields(raw, FIELD_CHECKS)
+  if (!checked.ok) return checked
   return {
     ok: true,
     body: {
-      ...raw,
+      ...checked.body,
       model: config.model,
       max_output_tokens: config.maxOutputTokens,
       // Not stored by OpenAI unless the chat asks for it (needed only for previous_response_id).
-      store: raw.store ?? false,
+      store: checked.body.store ?? false,
       ...(config.reasoningEffort ? { reasoning: { effort: config.reasoningEffort } } : {}),
     },
   }
+}
+
+/** Check a /v1/responses/compact request and stamp the proxy's model. */
+export function buildCompactBody(raw: unknown, config: Pick<OpenAIConfig, 'model'>): BodyCheck {
+  const checked = checkFields(raw, COMPACT_FIELD_CHECKS)
+  if (!checked.ok) return checked
+  return { ok: true, body: { ...checked.body, model: config.model } }
 }
 
 export function forwardToOpenAI(
@@ -129,8 +156,9 @@ export function forwardToOpenAI(
   apiKey: string,
   upstreamFetch: typeof fetch,
   signal?: AbortSignal,
+  url = OPENAI_RESPONSES_URL,
 ) {
-  return upstreamFetch(OPENAI_RESPONSES_URL, {
+  return upstreamFetch(url, {
     method: 'POST',
     headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
     body: JSON.stringify(body),

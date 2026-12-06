@@ -10,6 +10,7 @@ type SceneControls = {
   engine: ReturnType<typeof useEarthWorkspace>
   body: World
   focus: (body: World) => void
+  focusLocation: (body: World, latitude: number, longitude: number) => void
   project: (projection: Projection) => void
   stagePoint: (body: BodyId, latitude: number, longitude: number) => void
 }
@@ -35,6 +36,7 @@ export function usePreviewControl(
       scoreAt: (latitude, longitude) => scene().engine.scoreAt(latitude, longitude),
       readCellAt: (latitude, longitude, signal) => scene().engine.readCellAt(latitude, longitude, signal),
       focus: body => scene().focus(body),
+      focusLocation: (body, latitude, longitude) => scene().focusLocation(body, latitude, longitude),
       setProjection(projection) {
         const { body, focus, project } = scene()
         if (projection === 'plane' && body !== 'earth') focus('earth')
@@ -42,9 +44,7 @@ export function usePreviewControl(
         return projection === 'plane' ? 'earth' : body
       },
       place(body, latitude, longitude) {
-        const { body: shown, focus, stagePoint } = scene()
-        if (shown !== body) focus(body)
-        stagePoint(body, latitude, longitude)
+        scene().stagePoint(body, latitude, longitude)
       },
     })
     return () => onControl(null)

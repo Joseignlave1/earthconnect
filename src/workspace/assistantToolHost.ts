@@ -22,6 +22,7 @@ import { formatPointCall } from './planetaryPointCache.ts'
 import {
   assembleShaderProject,
   findShaderLocation,
+  isBuiltInShaderFile,
   resolveShaderFiles,
   selectShaderModule,
   shaderModuleId,
@@ -39,9 +40,10 @@ export type PreviewControl = {
   scoreAt(latitude: number, longitude: number): Promise<number | null>
   readCellAt(latitude: number, longitude: number, signal: AbortSignal): Promise<CellReading | null>
   focus(body: FocusBody): void
+  focusLocation?(body: FocusBody, latitude: number, longitude: number): void
   /** Returns the body shown afterwards; plane focuses Earth first. */
   setProjection(projection: Projection): FocusBody
-  /** Marks a point like a surface click, focusing its body. */
+  /** Marks a point on a planetary body without moving the camera. */
   place(body: PlanetaryBody, latitude: number, longitude: number): void
 }
 
@@ -51,6 +53,7 @@ export type WorkspaceToolDeps = {
   project(): ShaderProject
   writeSource(fileId: string, source: string): void
   createFile(name: string, kind: FileKind, source: string): string
+  deleteFile?(fileId: string): boolean
   openFile(fileId: string): void
   /** Mounted previews by preview file ID. */
   previews(): ReadonlyMap<string, PreviewControl>
@@ -240,6 +243,14 @@ export class WorkspaceToolHost implements AssistantToolHost {
     return { id: this.deps.createFile(name, kind, source) }
   }
 
+  deleteFile(fileId: string) {
+    if (!this.deps.deleteFile)
+      throw new ToolFailure('NOT_AVAILABLE', 'File deletion is not available in this workspace.')
+    if (isBuiltInShaderFile(fileId)) return false
+    this.cancelRun(fileId)
+    return this.deps.deleteFile(fileId)
+  }
+
   openFile(fileId: string) {
     this.deps.openFile(fileId)
   }
@@ -337,6 +348,12 @@ export class WorkspaceToolHost implements AssistantToolHost {
 
   focus(body: FocusBody, fileId?: string) {
     this.viewPreview(fileId).focus(body)
+  }
+
+  focusLocation(body: FocusBody, latitude: number, longitude: number, fileId?: string) {
+    const control = this.viewPreview(fileId)
+    if (control.focusLocation) control.focusLocation(body, latitude, longitude)
+    else control.focus(body)
   }
 
   setProjection(projection: Projection, fileId?: string) {

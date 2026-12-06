@@ -15,7 +15,8 @@ type ProjectFiles = {
   /** The latest project, including edits not yet published to React. */
   readProject: () => ShaderProject
   changeShader: (fileId: string, source: string, immediate?: boolean) => void
-  createFile: (name: string, kind: FileKind, source: string) => string
+  createFile: (name: string, kind: FileKind, source: string, open?: boolean) => string
+  deleteFile: (fileId: string) => boolean
   showFile: (fileId: string) => void
 }
 type PreviewActions = {
@@ -82,8 +83,15 @@ function createAssistantWorkspace() {
   const host = new WorkspaceToolHost({
     project: () => current().readProject(),
     writeSource: (fileId, source) => current().changeShader(fileId, source, true),
-    createFile: (name, kind, source) => current().createFile(name, kind, source),
-    openFile: fileId => current().showFile(fileId),
+    createFile: (name, kind, source) => current().createFile(name, kind, source, false),
+    deleteFile: fileId => current().deleteFile(fileId),
+    openFile(fileId) {
+      const { files, activeFileId } = current().readProject()
+      const file = files.find(entry => entry.id === fileId)
+      if (!file) return
+      if (file.closed || activeFileId !== fileId) current().showFile(fileId)
+      else if (workbench) void workbench.focusShader(fileId)
+    },
     previews: () => previews,
     activePreviewId() {
       const { readProject, visiblePreviews } = current()
