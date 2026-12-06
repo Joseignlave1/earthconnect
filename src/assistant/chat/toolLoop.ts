@@ -1,10 +1,12 @@
 import type { AssistantToolHost, ToolResult } from '../tools/contract.ts'
 import { dispatchTool } from '../tools/dispatch.ts'
-import type { ChatResponder, ChatTurn, ContextUsage } from './chatStore.ts'
+import type { ChatMessage, ChatResponder, ChatTurn, ContextUsage } from './chatStore.ts'
 import { editConfirmation } from './editConfirmation.ts'
 import { createFixAttempts, type FixAttempts } from './fixAttempts.ts'
 import {
+  type AssistantModel,
   DEFAULT_CONTEXT_LIMIT_TOKENS,
+  type HistoryMessage,
   type ModelConversation,
   type ModelRequest,
   type ModelToolCall,
@@ -137,7 +139,13 @@ async function streamRound(
   onCompacted: () => number,
   getCompactedCount: () => number,
 ) {
-  const request = (options.buildRequest ?? defaultRequest)(options.getHost())
+  const base = (options.buildRequest ?? defaultRequest)(options.getHost())
+  const request: ModelRequest = {
+    ...base,
+    model: base.model ?? turn.model,
+    reasoningEffort: base.reasoningEffort ?? turn.reasoningEffort,
+    serviceTier: base.serviceTier ?? turn.serviceTier,
+  }
   for await (const event of options.conversation.stream(request, turn.signal)) {
     if (event.type === 'text') turn.appendText(event.delta)
     else if (event.type === 'tool_call') turn.startTool(event.callId, event.name)
@@ -158,6 +166,23 @@ async function streamRound(
   return []
 }
 
+function priorHistoryMessages(history: readonly ChatMessage[]): HistoryMessage[] {
+  const result: HistoryMessage[] = []
+  for (const entry of history.slice(0, -1)) {
+    if (entry.role === 'user') {
+      result.push({ role: 'user', text: entry.text })
+      continue
+    }
+    const text = entry.parts
+      .filter(part => part.kind === 'text')
+      .map(part => part.text)
+      .join('\n\n')
+      .trim()
+    if (text) result.push({ role: 'assistant', text })
+  }
+  return result
+}
+
 /** The model tool loop (T-06): ask, run the tools the model asks for, send back their results, repeat. */
 export function createToolLoop(options: ToolLoopOptions) {
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS
@@ -170,6 +195,7 @@ export function createToolLoop(options: ToolLoopOptions) {
     if (message?.role !== 'user') return
     const runGeneration = generation
     const isReset = () => generation !== runGeneration
+    options.conversation.syncHistory?.(priorHistoryMessages(turn.history))
     options.conversation.addUserMessage(message.text)
     // Permission to fix a file and the count of failed runs both last for one reply.
     const state: LoopState = { ownFiles, allowed: new Set(), attempts: createFixAttempts(options.getHost), isReset }
@@ -187,10 +213,11 @@ export function createToolLoop(options: ToolLoopOptions) {
     throw new Error(`The assistant stopped after ${maxRounds} tool rounds without a final answer. Ask it to continue.`)
   }
 
-  async function compact(signal: AbortSignal): Promise<ContextUsage | undefined> {
+  async function compact(signal: AbortSignal, model?: AssistantModel): Promise<ContextUsage | undefined> {
     if (!options.conversation.compact) return undefined
     const runGeneration = generation
-    const request = (options.buildRequest ?? defaultRequest)(options.getHost())
+    const base = (options.buildRequest ?? defaultRequest)(options.getHost())
+    const request: ModelRequest = model ? { ...base, model: base.model ?? model } : base
     const result = await options.conversation.compact(request, signal)
     if (!result.compacted || generation !== runGeneration) return undefined
     compactedCount++

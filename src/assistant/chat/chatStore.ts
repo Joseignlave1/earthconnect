@@ -1,3 +1,12 @@
+import {
+  type AssistantModel,
+  DEFAULT_MODEL,
+  DEFAULT_REASONING_EFFORT,
+  DEFAULT_SERVICE_TIER,
+  type ReasoningEffort,
+  type ServiceTier,
+} from './modelClient.ts'
+
 export type TextPart = { kind: 'text'; text: string }
 /** What the user approves before the assistant changes or deletes one of their files. */
 export type EditConfirmation = {
@@ -40,20 +49,28 @@ export type ContextUsage = {
   compactedCount?: number
 }
 export type ChatMessage = UserMessage | AssistantMessage
-export type ChatState = {
+export type ChatSettings = {
+  model: AssistantModel
+  reasoningEffort: ReasoningEffort
+  serviceTier: ServiceTier
+}
+export type ChatState = ChatSettings & {
   messages: readonly ChatMessage[]
   busy: boolean
   context?: ContextUsage
   compacting?: boolean
   compactError?: string
 }
-export type ChatCompactor = (signal: AbortSignal) => Promise<ContextUsage | undefined>
+export type ChatCompactor = (signal: AbortSignal, model?: AssistantModel) => Promise<ContextUsage | undefined>
 
 /** One assistant reply in progress. The responder streams into it; the store owns the UI state. */
 export type ChatTurn = {
   /** The conversation up to and including the new user message. */
   history: readonly ChatMessage[]
   signal: AbortSignal
+  model: AssistantModel
+  reasoningEffort: ReasoningEffort
+  serviceTier: ServiceTier
   appendText: (delta: string) => void
   startTool: (callId: string, name: string) => void
   /** Record the parsed (or raw) arguments for an active tool call so the user can inspect them. */
@@ -173,6 +190,9 @@ type TurnOps = {
   replyId: string
   history: readonly ChatMessage[]
   signal: AbortSignal
+  model: AssistantModel
+  reasoningEffort: ReasoningEffort
+  serviceTier: ServiceTier
   live: () => boolean
   updateReply: (id: string, change: (message: AssistantMessage) => AssistantMessage) => void
   updateTool: (replyId: string, callId: string, change: (part: ToolPart) => ToolPart) => void
@@ -184,6 +204,9 @@ function buildTurn(ops: TurnOps): ChatTurn {
   return {
     history: ops.history,
     signal: ops.signal,
+    model: ops.model,
+    reasoningEffort: ops.reasoningEffort,
+    serviceTier: ops.serviceTier,
     appendText: delta => {
       if (!ops.live() || !delta) return
       ops.updateReply(ops.replyId, message => ({ ...message, parts: appendText(message.parts, delta) }))
@@ -227,7 +250,7 @@ async function runCompaction(
 ) {
   setState({ ...withoutCompacting(getState(), true), compacting: true })
   try {
-    const context = await compactor(signal)
+    const context = await compactor(signal, getState().model)
     if (live()) setState(withoutCompacting(getState(), false, { context }))
     return Boolean(context)
   } catch (error) {
@@ -239,26 +262,118 @@ async function runCompaction(
   }
 }
 
-/**
- * Chat state kept outside React, so the conversation survives the chat tab moving, hiding, or
- * closing. Compatible with useSyncExternalStore.
- */
-export function createChatStore(initialResponder: ChatResponder = notConnected) {
-  let state: ChatState = { messages: [], busy: false }
-  let responder = initialResponder
-  let resetResponder: (() => void) | undefined
-  let compactor: ChatCompactor | undefined
-  let controller: AbortController | undefined
-  const answers = createPendingAnswers()
-  let nextId = 0
-  const listeners = new Set<() => void>()
+const SETTINGS_KEY = 'earth-connect-assistant-settings'
+const VALID_MODELS = new Set<AssistantModel>(['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'])
+const VALID_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh', 'max'])
+const VALID_TIERS = new Set<ServiceTier>(['default', 'fast'])
 
-  function set(next: ChatState) {
-    state = next
-    for (const listener of [...listeners]) listener()
+function defaultSettings(): ChatSettings {
+  return { model: DEFAULT_MODEL, reasoningEffort: DEFAULT_REASONING_EFFORT, serviceTier: DEFAULT_SERVICE_TIER }
+}
+
+function loadSettings(): ChatSettings {
+  const defaults = defaultSettings()
+  if (typeof localStorage === 'undefined') return defaults
+  try {
+    const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null') as Record<string, unknown> | null
+    if (!raw || typeof raw !== 'object') return defaults
+    return {
+      model: VALID_MODELS.has(raw.model as AssistantModel) ? (raw.model as AssistantModel) : defaults.model,
+      reasoningEffort: VALID_EFFORTS.has(raw.reasoningEffort as ReasoningEffort)
+        ? (raw.reasoningEffort as ReasoningEffort)
+        : defaults.reasoningEffort,
+      serviceTier: VALID_TIERS.has(raw.serviceTier as ServiceTier)
+        ? (raw.serviceTier as ServiceTier)
+        : defaults.serviceTier,
+    }
+  } catch {
+    return defaults
   }
+}
 
+function saveSettings(settings: ChatSettings) {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
+  } catch {
+    /* Storage unavailable or quota exceeded. */
+  }
+}
+
+function initialChatState(persistSettings?: boolean): ChatState {
+  const settings = persistSettings ? loadSettings() : defaultSettings()
+  return { messages: [], busy: false, ...settings }
+}
+
+function emptyChatState(state: ChatState): ChatState {
+  return {
+    messages: [],
+    busy: false,
+    model: state.model,
+    reasoningEffort: state.reasoningEffort,
+    serviceTier: state.serviceTier,
+  }
+}
+
+function hydratedChatState(state: ChatState, messages: readonly ChatMessage[], context?: ContextUsage): ChatState {
+  return {
+    ...emptyChatState(state),
+    messages,
+    ...(context ? { context } : {}),
+  }
+}
+
+async function executeTurn(
+  responder: ChatResponder,
+  turn: ChatTurn,
+  live: () => boolean,
+  settle: (status: AssistantMessage['status'], error?: string) => void,
+  finish: () => void,
+) {
+  try {
+    await responder(turn)
+    if (live()) settle('done')
+  } catch (error) {
+    if (live()) settle('error', error instanceof Error ? error.message : String(error))
+  } finally {
+    finish()
+  }
+}
+
+function applySettings(state: ChatState, patch: Partial<ChatSettings>, persist?: boolean): ChatState | null {
+  const next = { ...state, ...patch }
+  if (
+    next.model === state.model &&
+    next.reasoningEffort === state.reasoningEffort &&
+    next.serviceTier === state.serviceTier
+  ) {
+    return null
+  }
+  if (persist) {
+    saveSettings({ model: next.model, reasoningEffort: next.reasoningEffort, serviceTier: next.serviceTier })
+  }
+  return next
+}
+
+function createSettingSetters(getState: () => ChatState, set: (next: ChatState) => void, persist?: boolean) {
+  function update(patch: Partial<ChatSettings>) {
+    const next = applySettings(getState(), patch, persist)
+    if (next) set(next)
+  }
+  return {
+    setModel: (model: AssistantModel) => update({ model }),
+    setReasoningEffort: (reasoningEffort: ReasoningEffort) => update({ reasoningEffort }),
+    setServiceTier: (serviceTier: ServiceTier) => update({ serviceTier }),
+  }
+}
+
+function createReplyMutators(
+  getState: () => ChatState,
+  set: (next: ChatState) => void,
+  answers: ReturnType<typeof createPendingAnswers>,
+) {
   function updateReply(id: string, change: (message: AssistantMessage) => AssistantMessage) {
+    const state = getState()
     const messages = replaceReply(state.messages, id, change)
     if (messages) set({ ...state, messages })
   }
@@ -278,6 +393,34 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
     return approval
   }
 
+  return { updateReply, updateTool, settle, askUser }
+}
+
+/**
+ * Chat state kept outside React, so the conversation survives the chat tab moving, hiding, or
+ * closing. Compatible with useSyncExternalStore.
+ */
+export function createChatStore(
+  initialResponder: ChatResponder = notConnected,
+  options?: { persistSettings?: boolean },
+) {
+  let state: ChatState = initialChatState(options?.persistSettings)
+  let responder = initialResponder
+  let resetResponder: (() => void) | undefined
+  let compactor: ChatCompactor | undefined
+  let controller: AbortController | undefined
+  const answers = createPendingAnswers()
+  let nextId = 0
+  const listeners = new Set<() => void>()
+
+  function set(next: ChatState) {
+    state = next
+    for (const listener of [...listeners]) listener()
+  }
+
+  const { updateReply, updateTool, settle, askUser } = createReplyMutators(() => state, set, answers)
+  const settings = createSettingSetters(() => state, set, options?.persistSettings)
+
   async function send(text: string) {
     const content = text.trim()
     if (!content || state.busy) return false
@@ -289,20 +432,30 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
     set(withoutCompacting({ ...state, messages: [...history, reply] }, true))
 
     const live = () => !signal.aborted && controller === turnController
-    const setContext = (context: ContextUsage) => set({ ...state, context })
-    const turn = buildTurn({ replyId: reply.id, history, signal, live, updateReply, updateTool, askUser, setContext })
-
-    try {
-      await responder(turn)
-      if (live()) settle(reply.id, 'done')
-    } catch (error) {
-      if (live()) settle(reply.id, 'error', error instanceof Error ? error.message : String(error))
-    } finally {
-      if (controller === turnController) {
+    const turn = buildTurn({
+      replyId: reply.id,
+      history,
+      signal,
+      model: state.model,
+      reasoningEffort: state.reasoningEffort,
+      serviceTier: state.serviceTier,
+      live,
+      updateReply,
+      updateTool,
+      askUser,
+      setContext: context => set({ ...state, context }),
+    })
+    await executeTurn(
+      responder,
+      turn,
+      live,
+      (status, error) => settle(reply.id, status, error),
+      () => {
+        if (controller !== turnController) return
         controller = undefined
         set({ ...state, busy: false })
-      }
-    }
+      },
+    )
     return true
   }
 
@@ -334,14 +487,14 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
     controller?.abort()
     controller = undefined
     resetResponder?.()
-    set({ messages: [], busy: false })
+    set(emptyChatState(state))
   }
 
   function hydrate(saved: { messages: readonly ChatMessage[]; context?: ContextUsage }) {
     if (state.messages.length > 0 || state.busy || !saved.messages.length) return false
     const messages = sanitizeMessagesForStorage(saved.messages)
     nextId = Math.max(nextId, maxMessageId(messages))
-    set({ messages, busy: false, ...(saved.context ? { context: saved.context } : {}) })
+    set(hydratedChatState(state, messages, saved.context))
     return true
   }
 
@@ -353,6 +506,7 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
     stop,
     clear,
     hydrate,
+    ...settings,
     answer: answers.answer,
     setResponder(next: ChatResponder, reset?: () => void, compactNow?: ChatCompactor) {
       responder = next
@@ -363,4 +517,4 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
 }
 
 /** The workspace's single conversation, shared by every mount of the chat tab. */
-export const assistantChat = createChatStore()
+export const assistantChat = createChatStore(notConnected, { persistSettings: true })

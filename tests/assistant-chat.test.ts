@@ -134,7 +134,13 @@ test('clear empties the conversation and a new responder serves later turns', as
   void store.send('first')
   store.clear()
   assert.equal(turns[0]?.signal.aborted, true)
-  assert.deepEqual(store.getSnapshot(), { messages: [], busy: false })
+  assert.deepEqual(store.getSnapshot(), {
+    messages: [],
+    busy: false,
+    model: 'gpt-6.2-sol',
+    reasoningEffort: 'high',
+    serviceTier: 'default',
+  })
 
   store.setResponder(async ({ appendText }) => appendText('from the new responder'))
   await store.send('second')

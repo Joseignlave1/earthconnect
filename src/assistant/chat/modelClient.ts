@@ -5,8 +5,22 @@ import type { JsonSchemaObject } from '../tools/contract.ts'
  * code that knows the provider's request format, streaming events and history items.
  */
 
+export type AssistantModel = 'gpt-6.2-sol' | 'gpt-6.1-terra' | 'gpt-6-luna'
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+export type ServiceTier = 'default' | 'fast'
+
+export const DEFAULT_MODEL: AssistantModel = 'gpt-6.2-sol'
+export const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'high'
+export const DEFAULT_SERVICE_TIER: ServiceTier = 'default'
+
 export type ModelTool = { name: string; description: string; parameters: JsonSchemaObject }
-export type ModelRequest = { instructions: string; tools: readonly ModelTool[] }
+export type ModelRequest = {
+  instructions: string
+  tools: readonly ModelTool[]
+  model?: AssistantModel
+  reasoningEffort?: ReasoningEffort
+  serviceTier?: ServiceTier
+}
 export type ModelToolCall = { callId: string; name: string; arguments: string }
 export type ModelUsage = {
   inputTokens: number
@@ -33,6 +47,8 @@ export class ModelError extends Error {
   }
 }
 
+export type HistoryMessage = { role: 'user'; text: string } | { role: 'assistant'; text: string }
+
 /** Default token threshold for history compaction and the UI context gauge. */
 export const DEFAULT_CONTEXT_LIMIT_TOKENS = 64_000
 
@@ -42,6 +58,8 @@ export type CompactionResult = { compacted: boolean; outputTokens?: number }
 export interface ModelConversation {
   /** Token threshold at which this conversation compacts its history, used for the UI gauge. */
   readonly contextLimitTokens?: number
+  /** Ensure prior visible turns exist in model history if provider state was lost or desynced. */
+  syncHistory?(messages: readonly HistoryMessage[]): void
   addUserMessage(text: string): void
   /**
    * Stream one model response and add it to the history once it completes. Throws ModelError on failure and the

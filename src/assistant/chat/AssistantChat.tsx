@@ -26,6 +26,7 @@ import {
 } from './chatStore.ts'
 import type { FileTarget, LocationTarget } from './markdown.ts'
 import { Markdown } from './Markdown.tsx'
+import { ModelPicker } from './ModelPicker.tsx'
 import './AssistantChat.css'
 
 const EXAMPLE_PROMPTS = [
@@ -425,8 +426,50 @@ function ContextMeter({
   )
 }
 
+function ComposerActions({
+  context,
+  busy,
+  compacting,
+  compactError,
+  canSend,
+  onCompact,
+  onStop,
+}: {
+  context?: ContextUsage
+  busy: boolean
+  compacting: boolean
+  compactError?: string
+  canSend: boolean
+  onCompact: () => void
+  onStop: () => void
+}) {
+  return (
+    <div className="assistant-composer-actions">
+      {context ? (
+        <ContextMeter
+          context={context}
+          busy={busy}
+          compacting={compacting}
+          error={compactError}
+          onCompact={onCompact}
+        />
+      ) : null}
+      {busy ? (
+        <button type="button" className="assistant-send" onClick={onStop} title="Stop" aria-label="Stop the reply">
+          <Square size={13} aria-hidden="true" />
+        </button>
+      ) : (
+        <button type="submit" className="assistant-send" disabled={!canSend} title="Send" aria-label="Send">
+          <ArrowUp size={15} aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  )
+}
+
 export function AssistantChat({ store = assistantChat }: { store?: ChatStore }) {
-  const { messages, busy, context, compacting, compactError } = useSyncExternalStore(store.subscribe, store.getSnapshot)
+  const { messages, busy, model, reasoningEffort, serviceTier, context, compacting, compactError } =
+    useSyncExternalStore(store.subscribe, store.getSnapshot)
   const [draft, setDraft] = useState('')
   const composer = useRef<HTMLTextAreaElement>(null)
   const log = useRef<HTMLDivElement>(null)
@@ -513,30 +556,26 @@ export function AssistantChat({ store = assistantChat }: { store?: ChatStore }) 
           placeholder="Describe the terrain you are looking for…"
           aria-label="Message the assistant"
         />
-        {context ? (
-          <ContextMeter
+        <div className="assistant-composer-bar">
+          <ModelPicker
+            model={model}
+            reasoningEffort={reasoningEffort}
+            serviceTier={serviceTier}
+            busy={busy}
+            onModel={store.setModel}
+            onReasoningEffort={store.setReasoningEffort}
+            onServiceTier={store.setServiceTier}
+          />
+          <ComposerActions
             context={context}
             busy={busy}
             compacting={Boolean(compacting)}
-            error={compactError}
+            compactError={compactError}
+            canSend={Boolean(draft.trim())}
             onCompact={() => void store.compact()}
+            onStop={() => store.stop()}
           />
-        ) : null}
-        {busy ? (
-          <button
-            type="button"
-            className="assistant-send"
-            onClick={() => store.stop()}
-            title="Stop"
-            aria-label="Stop the reply"
-          >
-            <Square size={13} aria-hidden="true" />
-          </button>
-        ) : (
-          <button type="submit" className="assistant-send" disabled={!draft.trim()} title="Send" aria-label="Send">
-            <ArrowUp size={15} aria-hidden="true" />
-          </button>
-        )}
+        </div>
       </form>
     </div>
   )

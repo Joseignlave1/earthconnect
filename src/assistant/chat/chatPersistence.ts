@@ -143,6 +143,8 @@ export function attachChatPersistence(
   let dirtyBeforeHydrate = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let writeQueue = Promise.resolve()
+  let lastMessages = store.getSnapshot().messages
+  let lastContext = store.getSnapshot().context
 
   function flush(): Promise<void> {
     clearTimeout(timer)
@@ -156,11 +158,14 @@ export function attachChatPersistence(
 
   function schedule() {
     if (restoring || disposed) return
+    const { messages, context, busy } = store.getSnapshot()
+    if (messages === lastMessages && context === lastContext) return
+    lastMessages = messages
+    lastContext = context
     if (!hydrated) {
       dirtyBeforeHydrate = true
       return
     }
-    const { busy } = store.getSnapshot()
     if (!busy) {
       void flush()
       return
@@ -185,6 +190,9 @@ export function attachChatPersistence(
     restoring = true
     try {
       if (store.hydrate({ messages: saved.messages, context: saved.context })) {
+        const current = store.getSnapshot()
+        lastMessages = current.messages
+        lastContext = current.context
         loop.restore({
           modelState: saved.modelState,
           ownFiles: saved.ownFiles,

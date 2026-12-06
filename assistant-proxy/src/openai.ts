@@ -9,6 +9,7 @@ export const OPENAI_COMPACT_URL = 'https://api.openai.com/v1/responses/compact'
 export type OpenAIConfig = {
   apiKey: string
   model: string
+  allowedModels?: readonly string[]
   maxOutputTokens: number
   reasoningEffort?: string
 }
@@ -32,6 +33,8 @@ const ITEM_TYPES = new Set([
 const CONTENT_TYPES = new Set(['input_text', 'output_text', 'refusal'])
 const INCLUDE_VALUES = new Set(['reasoning.encrypted_content'])
 const TOOL_CHOICES = new Set(['auto', 'none', 'required'])
+const REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
+const SERVICE_TIERS = new Set(['default', 'fast'])
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -96,8 +99,24 @@ const checkInclude: FieldCheck = value =>
     ? undefined
     : `may only contain ${[...INCLUDE_VALUES].map(entry => `"${entry}"`).join(', ')}`
 
-/** The fields the chat may send. Anything else, `model` included, is refused rather than silently dropped. */
+const checkReasoning: FieldCheck = value => {
+  if (!isObject(value)) return 'must be an object with "effort"'
+  const extra = Object.keys(value).find(key => key !== 'effort')
+  if (extra) return `has unsupported field "${extra}"`
+  if (typeof value.effort !== 'string' || !REASONING_EFFORTS.has(value.effort)) {
+    return `effort must be one of ${[...REASONING_EFFORTS].map(entry => `"${entry}"`).join(', ')}`
+  }
+  return undefined
+}
+
+const checkServiceTier: FieldCheck = value =>
+  typeof value === 'string' && SERVICE_TIERS.has(value)
+    ? undefined
+    : `must be one of ${[...SERVICE_TIERS].map(entry => `"${entry}"`).join(', ')}`
+
+/** The fields the chat may send. Anything else is refused rather than silently dropped. */
 const FIELD_CHECKS: Record<string, FieldCheck> = {
+  model: isString,
   input: checkInput,
   instructions: isString,
   tools: checkTools,
@@ -107,12 +126,27 @@ const FIELD_CHECKS: Record<string, FieldCheck> = {
   stream: isBoolean,
   store: isBoolean,
   include: checkInclude,
+  reasoning: checkReasoning,
+  service_tier: checkServiceTier,
 }
 
 /** The fields the compact endpoint accepts from the chat. */
 const COMPACT_FIELD_CHECKS: Record<string, FieldCheck> = {
+  model: isString,
   input: checkInput,
   instructions: isString,
+}
+
+function resolveModel(rawModel: unknown, config: Pick<OpenAIConfig, 'model' | 'allowedModels'>) {
+  if (rawModel === undefined) return { ok: true as const, model: config.model }
+  const allowed = new Set([config.model, ...(config.allowedModels ?? [])])
+  if (typeof rawModel !== 'string' || !allowed.has(rawModel)) {
+    return {
+      ok: false as const,
+      message: `Field "model": must be one of ${[...allowed].map(m => `"${m}"`).join(', ')}.`,
+    }
+  }
+  return { ok: true as const, model: rawModel }
 }
 
 function checkFields(raw: unknown, checks: Record<string, FieldCheck>): BodyCheck {
@@ -127,28 +161,36 @@ function checkFields(raw: unknown, checks: Record<string, FieldCheck>): BodyChec
   return { ok: true, body: raw }
 }
 
-/** Check the chat's request and add what the proxy decides: model, output cap, reasoning effort and storage. */
+/** Check the chat's request and add what the proxy decides: allowlisted model, output cap, default reasoning and storage. */
 export function buildResponsesBody(raw: unknown, config: Omit<OpenAIConfig, 'apiKey'>): BodyCheck {
   const checked = checkFields(raw, FIELD_CHECKS)
   if (!checked.ok) return checked
+  const resolved = resolveModel(checked.body.model, config)
+  if (!resolved.ok) return resolved
+  if (checked.body.service_tier === undefined) {
+    return { ok: false, message: 'Field "service_tier" is required.' }
+  }
+  const reasoning = checked.body.reasoning ?? (config.reasoningEffort ? { effort: config.reasoningEffort } : undefined)
   return {
     ok: true,
     body: {
       ...checked.body,
-      model: config.model,
+      model: resolved.model,
       max_output_tokens: config.maxOutputTokens,
       // Not stored by OpenAI unless the chat asks for it (needed only for previous_response_id).
       store: checked.body.store ?? false,
-      ...(config.reasoningEffort ? { reasoning: { effort: config.reasoningEffort } } : {}),
+      ...(reasoning ? { reasoning } : {}),
     },
   }
 }
 
-/** Check a /v1/responses/compact request and stamp the proxy's model. */
-export function buildCompactBody(raw: unknown, config: Pick<OpenAIConfig, 'model'>): BodyCheck {
+/** Check a /v1/responses/compact request and validate its model against the proxy's allowlist. */
+export function buildCompactBody(raw: unknown, config: Pick<OpenAIConfig, 'model' | 'allowedModels'>): BodyCheck {
   const checked = checkFields(raw, COMPACT_FIELD_CHECKS)
   if (!checked.ok) return checked
-  return { ok: true, body: { ...checked.body, model: config.model } }
+  const resolved = resolveModel(checked.body.model, config)
+  if (!resolved.ok) return resolved
+  return { ok: true, body: { ...checked.body, model: resolved.model } }
 }
 
 export function forwardToOpenAI(

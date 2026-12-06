@@ -10,13 +10,14 @@ const URL_BASE = 'https://proxy.example.workers.dev'
 const env: Env = {
   OPENAI_API_KEY: 'sk-test-secret',
   OPENAI_MODEL: 'test-model',
-  REASONING_EFFORT: 'low',
+  ALLOWED_MODELS: 'test-model,gpt-6.1-terra,gpt-6-luna',
+  REASONING_EFFORT: 'high',
   MAX_OUTPUT_TOKENS: '1000',
   MAX_BODY_BYTES: '2048',
   ALLOWED_ORIGINS: `${SITE},http://localhost:5173`,
 }
 
-const minimalBody = { input: [{ role: 'user', content: 'hola' }], stream: true }
+const minimalBody = { input: [{ role: 'user', content: 'hola' }], stream: true, service_tier: 'default' }
 
 type Call = { url: string; init: RequestInit; body: Record<string, unknown> }
 
@@ -98,8 +99,32 @@ test('forwards to OpenAI with the secret key and the model, cap and storage the 
     model: 'test-model',
     max_output_tokens: 1000,
     store: false,
-    reasoning: { effort: 'low' },
+    reasoning: { effort: 'high' },
   })
+})
+
+test('requires service_tier and accepts allowlisted models, reasoning efforts, and service tiers', async () => {
+  const { calls, upstream } = fakeUpstream()
+  const missingTier = await handleRequest(post({ input: [{ role: 'user', content: 'hola' }] }), env, upstream)
+  assert.equal(missingTier.status, 400)
+  assert.match((await errorOf(missingTier)).message, /"service_tier" is required/)
+
+  for (const [model, reasoning, service_tier] of [
+    ['test-model', { effort: 'low' }, 'default'],
+    ['gpt-6.1-terra', { effort: 'medium' }, 'fast'],
+    ['gpt-6-luna', { effort: 'xhigh' }, 'default'],
+    ['gpt-6-luna', { effort: 'max' }, 'fast'],
+  ] as const) {
+    const response = await handleRequest(
+      post({ model, input: [{ role: 'user', content: 'hola' }], reasoning, service_tier }),
+      env,
+      upstream,
+    )
+    assert.equal(response.status, 200)
+    assert.equal(calls.at(-1)?.body.model, model)
+    assert.deepEqual(calls.at(-1)?.body.reasoning, reasoning)
+    assert.equal(calls.at(-1)?.body.service_tier, service_tier)
+  }
 })
 
 test('streams the upstream answer through with CORS headers and without upstream cookies', async () => {
@@ -127,7 +152,7 @@ test('streams the upstream answer through with CORS headers and without upstream
 test('refuses fields and content the chat does not need', async () => {
   const { calls, upstream } = fakeUpstream()
   const cases: [unknown, RegExp][] = [
-    [{ ...minimalBody, model: 'gpt-expensive' }, /"model" is not accepted/],
+    [{ ...minimalBody, model: 'gpt-6.2-astra' }, /"model": must be one of/],
     [{ ...minimalBody, tools: [{ type: 'web_search' }] }, /tools\[0\] must be a function tool/],
     [{ ...minimalBody, tools: [{ type: 'mcp', server_url: 'https://x' }] }, /must be a function tool/],
     [
@@ -140,6 +165,10 @@ test('refuses fields and content the chat does not need', async () => {
     ],
     [{ input: [{ type: 'file_search_call' }] }, /unsupported type "file_search_call"/],
     [{ ...minimalBody, include: ['file_search_call.results'] }, /"include"/],
+    [{ ...minimalBody, reasoning: { effort: 'none' } }, /"reasoning": effort must be one of/],
+    [{ ...minimalBody, reasoning: { effort: 'high', summary: 'auto' } }, /"reasoning": has unsupported field/],
+    [{ ...minimalBody, service_tier: 'ultrafast' }, /"service_tier": must be one of/],
+    [{ ...minimalBody, service_tier: 'priority' }, /"service_tier": must be one of/],
     [{ ...minimalBody, stream: 'yes' }, /"stream": must be a boolean/],
     [{ stream: true }, /"input" is required/],
     [{ input: [] }, /non-empty/],
@@ -166,7 +195,13 @@ test('accepts the items a tool loop sends back: function calls, their outputs an
     { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] },
   ]
   const response = await handleRequest(
-    post({ input, include: ['reasoning.encrypted_content'], tool_choice: 'auto', parallel_tool_calls: false }),
+    post({
+      input,
+      include: ['reasoning.encrypted_content'],
+      tool_choice: 'auto',
+      parallel_tool_calls: false,
+      service_tier: 'fast',
+    }),
     env,
     upstream,
   )
@@ -324,6 +359,7 @@ test('forwards /v1/responses/compact with the proxy model and accepts compaction
         { role: 'user', content: 'next' },
       ],
       stream: true,
+      service_tier: 'fast',
     }),
     env,
     upstream,

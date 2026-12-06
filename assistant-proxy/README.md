@@ -27,9 +27,10 @@ Decisions behind it:
 - **A separate Worker** rather than a Pages Function. It deploys independently from the site, keeps its own secret
   and rate limit, and runs locally with `wrangler dev`.
 - **An allow-list, not a pass-through.** An open proxy would let anyone use the team's key for anything. The proxy
-  fixes the model, the output cap and the reasoning effort, and accepts only what the chat needs: function tools
-  and text content. Unknown fields are refused with a 400 rather than dropped, so that a client mistake shows up
-  at once.
+  restricts `model` to `ALLOWED_MODELS` (defaulting to `OPENAI_MODEL`), fixes the output cap, defaults reasoning effort
+  to `high` (allowing `low` / `medium` / `high` / `xhigh` / `max`), requires `service_tier` (`default` / `fast`), and
+  accepts only what the chat needs: function tools and text content. Unknown fields are refused with a 400 rather than
+  dropped, so that a client mistake shows up at once.
 - **Streaming is passed through unchanged.** The Worker never buffers or parses OpenAI's events, and the chat parses
   them itself (T-06).
 - **Nothing stored by default.** `store` defaults to `false`, so OpenAI does not keep the conversations. The chat may
@@ -45,9 +46,10 @@ The root `tsconfig.json` references [`tsconfig.json`](tsconfig.json), so `npx ts
 
 - **One route:** `POST /v1/responses`, with a JSON body in the Responses API format. It also answers `OPTIONS`
   preflights. Any other route gets 404.
-- **Accepted fields:** `input`, `instructions`, `tools`, `tool_choice`, `parallel_tool_calls`,
-  `previous_response_id`, `stream`, `store` and `include`. Everything else is refused, `model` included. More
-  precisely:
+- **Accepted fields:** `input` (required), `service_tier` (required: `default` or `fast`), `model` (optional, must be
+  in `ALLOWED_MODELS` or `OPENAI_MODEL`), `reasoning` (optional `{ effort }` in `low`, `medium`, `high`, `xhigh`, `max`;
+  defaults to `REASONING_EFFORT`), `instructions`, `tools`, `tool_choice`, `parallel_tool_calls`,
+  `previous_response_id`, `stream`, `store`, and `include`. Everything else is refused. More precisely:
   - Tools must be `type: "function"`. Hosted tools such as web search, file search or MCP are refused.
   - Input content must be text. Images, files and audio are refused.
   - `include` may only be `reasoning.encrypted_content`.
@@ -76,13 +78,14 @@ or OpenAI's own rate limit and quota.
 Non-secret settings are in [`wrangler.toml`](wrangler.toml) under `[vars]`. Restart `proxy:dev`, or redeploy,
 after changing them.
 
-| Variable            | Meaning                                                                      |
-| ------------------- | ---------------------------------------------------------------------------- |
-| `OPENAI_MODEL`      | Model for every request. Check OpenAI's model list before deploying.         |
-| `REASONING_EFFORT`  | Reasoning effort sent to the model; leave empty for models without reasoning |
-| `MAX_OUTPUT_TOKENS` | `max_output_tokens` for every request                                        |
-| `MAX_BODY_BYTES`    | Largest accepted request body                                                |
-| `ALLOWED_ORIGINS`   | Comma-separated origins; `https://*.example.dev` allows one subdomain level  |
+| Variable            | Meaning                                                                                   |
+| ------------------- | ----------------------------------------------------------------------------------------- |
+| `OPENAI_MODEL`      | Default model when the request omits `model`. Check OpenAI's model list before deploying. |
+| `ALLOWED_MODELS`    | Comma-separated model allowlist accepted from the chat (`OPENAI_MODEL` is always allowed) |
+| `REASONING_EFFORT`  | Default reasoning effort when omitted; leave empty for models without reasoning           |
+| `MAX_OUTPUT_TOKENS` | `max_output_tokens` for every request                                                     |
+| `MAX_BODY_BYTES`    | Largest accepted request body                                                             |
+| `ALLOWED_ORIGINS`   | Comma-separated origins; `https://*.example.dev` allows one subdomain level               |
 
 The rate limit is set by `[[ratelimits]]` in the same file (`limit` per `period`; the period is 10 or 60 seconds).
 `compatibility_date` is the newest that Wrangler 4.129.0 runs locally. Upgrade both together.

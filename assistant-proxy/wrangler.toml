@@ -6,8 +6,9 @@ compatibility_date = "2026-09-10"
 # or in assistant-proxy/.dev.vars (local, git-ignored).
 [vars]
 OPENAI_MODEL = "gpt-6.2-sol"
-REASONING_EFFORT = "low"
-MAX_OUTPUT_TOKENS = "4096"
+ALLOWED_MODELS = "gpt-6.2-sol,gpt-6.1-terra,gpt-6-luna"
+REASONING_EFFORT = "high"
+MAX_OUTPUT_TOKENS = "16384"
 MAX_BODY_BYTES = "524288"
 ALLOWED_ORIGINS = "https://earth-connect.pages.dev,http://localhost:5173,http://127.0.0.1:5173"
 
