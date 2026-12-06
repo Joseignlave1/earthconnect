@@ -83,11 +83,6 @@ export class PlanetTileCache extends Ecv3TileCacheBase<PlanetTileBody> {
     return packId >= 0 && packId < PLANET_TILE_PACKS
   }
 
-  protected override acceptsTile = (body: PlanetTileBody, packId: number, key: number): boolean => {
-    // Moon SLDEM2015 DEM stops at ±60° (bands 2..9 => packs 8..39); ignore legacy extruded DEM tiles in polar bands.
-    return !(body === 'moon' && ((key >>> 24) & 0xff) === 1 && (packId < 8 || packId >= 40))
-  }
-
   protected packIdForTile(level: number, tx: number, ty: number): number {
     const band = ty >>> level
     const qCols = 6 << level
@@ -96,7 +91,7 @@ export class PlanetTileCache extends Ecv3TileCacheBase<PlanetTileBody> {
   }
 
   protected packUrl(body: PlanetTileBody, packId: number): string {
-    const ver = body === 'moon' ? 'p2r2' : 'p2r'
+    const ver = body === 'moon' ? 'p2r5' : 'p2r3'
     return `${ECV3_CDN_BASE}/ecv3-v2/${body}/${body}-ecv3-p${String(packId).padStart(2, '0')}.ecv3?v=${ver}`
   }
 

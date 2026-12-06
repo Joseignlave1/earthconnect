@@ -97,12 +97,13 @@ Credit: NASA and the MOLA Science Team, distributed by NASA PDS.
 Signed big-endian samples are metres relative to the MOLA areoid.
 https://pds-geosciences.wustl.edu/mgs/urn-nasa-pds-mgs_mola_topography_derived/meg032/megt90n000fb.img
 
-mars-albedo.webp
+mars-albedo.avif / mars-albedo.webp
 
-USGS Astrogeology Science Center / NASA Mars Viking Global Color Mosaic (925 m/px,
-Simple Cylindrical Mars, public domain), Lanczos-resampled to 8192 x 4096 WebP.
-Credit: USGS Astrogeology Science Center / NASA Viking Mission.
-https://planetarymaps.usgs.gov/mosaic/Mars_Viking_ClrMosaic_global_925m.tif
+ESA Mars Express High Resolution Stereo Camera (HRSC) High-Altitude Global Colour
+Mosaic V1.0 (2023, 2000 m/px, simple cylindrical EPSG:49910), 8192 x 4096 AVIF/WebP.
+Credit: ESA / DLR / Freie Universität Berlin (G. Michael et al.).
+DOI: https://doi.org/10.57780/esa-t4y39mj
+WMS layer HRSCHAMOS: https://maps.planet.fu-berlin.de/eqc-bin/wms
 
 mars-tiles-0.bin .. mars-tiles-3.bin
 

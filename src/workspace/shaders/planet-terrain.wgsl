@@ -284,7 +284,6 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
   if (u.tilesReady > .001) {
     let tileCoord = vec2f(fract(uv.x), clamp(uv.y, 0., .999999));
     let cosLat = max(abs(cos((.5 - uv.y) * PLANET_PI)), .01);
-    let latDeg = abs(.5 - uv.y) * 180.;
     let pageDims = vec2f(textureDimensions(tilePage));
     let halfH = pageDims.y * .5;
     let albCell = vec2i(clamp(floor(tileCoord * vec2f(pageDims.x, halfH)), vec2f(0.), vec2f(pageDims.x - 1., halfH - 1.)));
@@ -328,10 +327,8 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
     let normEntry = textureLoad(tilePage, albCell + vec2i(0, i32(halfH)), 0);
     let normSel = selectPlanetTile(normEntry, albCell, tileCoord, s.uvDx, s.uvDy, cosLat);
     if (normSel.valid) {
-      // Moon SLDEM2015 high-res DEM ends at +-60 deg; fade out cleanly before the band edge
-      // so legacy gutter-extruded +-60..75 deg packs never paint meridional stripes.
-      let demBandFade = select(1. - smoothstep(58.5, 59.85, latDeg), 1., u.bodyKind > .5);
-      let polarSafe = smoothstep(.04, .14, length(p.xz)) * demBandFade;
+      // Fade equirectangular tangent-frame normals only inside +-86..88.6 deg right at the pole singularity.
+      let polarSafe = smoothstep(.025, .07, length(p.xz));
       if (polarSafe > .001) {
         let nFade = planetSlotFade(96u + normSel.slot);
         let nSample = textureSampleGrad(
@@ -470,12 +467,9 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
     // so mid-frequency ejecta/mare edges stay crisp while orbital pushframe swath steps cancel out.
     let tileCoarse = tileCoarseLuma;
     if (isMars) {
-      let latDeg = abs(.5 - uv.y) * 180.;
-      let marsBandFade = 1. - smoothstep(61., 64.5, latDeg);
-      let wMars = tileWeight * marsBandFade;
       let detailRatio = clamp((tileAlbedo.r + .06) / (tileCoarse + .06), .45, 1.90);
       let marsDetailed = surfaceLinear * pow(detailRatio, 1.30);
-      surfaceLinear = mix(surfaceLinear, marsDetailed, wMars);
+      surfaceLinear = mix(surfaceLinear, marsDetailed, tileWeight);
     } else {
       let detailRatio = clamp((tileAlbedo.r + .08) / (tileCoarse + .08), .45, 1.95);
       let moonDetailed = surfaceLinear * pow(detailRatio, 1.35);

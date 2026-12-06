@@ -1,7 +1,7 @@
 {
   "format": "earth-connect-assets-v1",
   "runtimeFileCount": 45,
-  "runtimeBytes": 127995063,
+  "runtimeBytes": 129860031,
   "scoreManifest": {
     "key": "compute-data/world/manifest-3e4e6014af8cc4a1d70db6a283df7d319262ac47f5ebac0ddeae1ec2dcaa1d05.json",
     "bytes": 16872,
@@ -373,10 +373,10 @@
       "role": "runtime"
     },
     "textures/mars-albedo.avif": {
-      "key": "assets/textures/mars-albedo-3ad402582f86125f7365a337ca5a8e051aeeed137c87e251082b7d1ff877a34b.avif",
-      "bytes": 853816,
-      "sha256": "3ad402582f86125f7365a337ca5a8e051aeeed137c87e251082b7d1ff877a34b",
-      "etag": "c0569ea3e91d6ef090b48d3f19cec79e",
+      "key": "assets/textures/mars-albedo-c010a5b4abcfb3a917b9d505d20d29044019a59caae459e21dda10dc75534c19.avif",
+      "bytes": 2718784,
+      "sha256": "c010a5b4abcfb3a917b9d505d20d29044019a59caae459e21dda10dc75534c19",
+      "etag": "1e56cd094092bc29170fc2185a987ba9",
       "contentType": "image/avif",
       "cacheControl": "public, max-age=31536000, immutable",
       "role": "runtime"
@@ -429,15 +429,15 @@
       "role": "metadata"
     },
     "textures/CREDITS.txt": {
-      "key": "assets/textures/CREDITS-38e37d492bc680fc78690718384845727a662f9f5cb5364dd214b1450bb4fc8e.txt",
-      "bytes": 7418,
-      "sha256": "38e37d492bc680fc78690718384845727a662f9f5cb5364dd214b1450bb4fc8e",
-      "etag": "3ddc60ab18bbef0f5bac75ba157f4c1f",
+      "key": "assets/textures/CREDITS-68efef48fb4f860c6c25874f9bb6c8ad7414097ff8a3125ada5ddbccc1c34161.txt",
+      "bytes": 7476,
+      "sha256": "68efef48fb4f860c6c25874f9bb6c8ad7414097ff8a3125ada5ddbccc1c34161",
+      "etag": "9e9342835dcae2fcc92a9d266e446014",
       "contentType": "text/plain; charset=utf-8",
       "cacheControl": "public, max-age=31536000, immutable",
       "role": "metadata"
     }
   },
-  "release": "d6eafbcb9f9d24e8cc515e6128c18aef7c8cfd4b6e77c1872d1a022aefe6c573",
-  "immutableManifestKey": "releases/d6eafbcb9f9d24e8cc515e6128c18aef7c8cfd4b6e77c1872d1a022aefe6c573.json"
+  "release": "2655959826ef10856acb6e31078ed577516d0678db1a292a76996ff559dcf532",
+  "immutableManifestKey": "releases/2655959826ef10856acb6e31078ed577516d0678db1a292a76996ff559dcf532.json"
 }
