@@ -68,8 +68,16 @@ fn terrainContours(height: f32, gradient: vec2f, interval: f32, detail: vec2f, p
 
 fn terrainContoursSplit(height: f32, gradient: vec2f, landInterval: f32, seaInterval: f32, detail: vec2f, pixelRatio: f32) -> f32 {
   let g = length(gradient);
-  let major = contourLineSplit(height, g, landInterval, seaInterval, 1.25, pixelRatio);
-  let minor = contourLineSplit(height, g, landInterval * .5, seaInterval * .5, .95, pixelRatio) * detail.x * .65;
-  let fine = contourLineSplit(height, g, landInterval * .25, seaInterval * .25, .8, pixelRatio) * detail.y * .4;
-  return max(major, max(minor, fine));
+  let scales = array<f32, 3>(1., .5, .25);
+  let widths = array<f32, 3>(1.25, .95, .8);
+  let weights = array<f32, 3>(1., detail.x * .65, detail.y * .4);
+  var out = 0.;
+  for (var i = 0u; i < 3u; i++) {
+    let w = weights[i];
+    if (w > .001) {
+      let s = scales[i];
+      out = max(out, contourLineSplit(height, g, landInterval * s, seaInterval * s, widths[i], pixelRatio) * w);
+    }
+  }
+  return out;
 }

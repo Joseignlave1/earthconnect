@@ -1,5 +1,7 @@
+import type { DBSchema, IDBPTransaction } from 'idb'
 import { comparisonExamples } from './comparisonExamples.ts'
 import { helloWorldExample } from './helloWorldExample.ts'
+import { createCachedWorkspaceDatabase } from './openWorkspaceDatabase.ts'
 
 const examples = [...comparisonExamples, helloWorldExample]
 
@@ -43,46 +45,64 @@ const metaKey = 'project'
 
 type ProjectMeta = { activeFileId: string; fileOrder: string[] }
 
-let openDatabasePromise: Promise<IDBDatabase | null> | null = null
-let writeQueue = Promise.resolve()
+interface ProjectDatabase extends DBSchema {
+  files: { key: IDBValidKey; value: unknown }
+  meta: { key: string; value: unknown }
+}
 
-function openProjectDatabase(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null)
-  if (!openDatabasePromise) {
-    openDatabasePromise = new Promise(resolve => {
-      let settled = false
-      const finish = (db: IDBDatabase | null) => {
-        if (settled) return
-        settled = true
-        if (!db) openDatabasePromise = null
-        resolve(db)
-      }
-      try {
-        const request = indexedDB.open(dbName, 1)
-        request.onupgradeneeded = () => {
-          const db = request.result
-          if (!db.objectStoreNames.contains(filesStore)) db.createObjectStore(filesStore, { keyPath: 'id' })
-          if (!db.objectStoreNames.contains(metaStore)) db.createObjectStore(metaStore)
-        }
-        request.onsuccess = () => {
-          const db = request.result
-          db.onversionchange = () => {
-            db.close()
-            openDatabasePromise = null
-          }
-          db.onclose = () => {
-            openDatabasePromise = null
-          }
-          finish(db)
-        }
-        request.onerror = () => finish(null)
-        request.onblocked = () => finish(null)
-      } catch {
-        finish(null)
-      }
-    })
+let writeQueue = Promise.resolve()
+let fallbackRevision = 0
+const openProjectDatabase = createCachedWorkspaceDatabase<ProjectDatabase>(dbName, db => {
+  if (!db.objectStoreNames.contains(filesStore)) db.createObjectStore(filesStore, { keyPath: 'id' })
+  if (!db.objectStoreNames.contains(metaStore)) db.createObjectStore(metaStore)
+})
+
+function restoreProjectRecords(meta: unknown, records: unknown[]) {
+  if (!meta || typeof meta !== 'object') return null
+  const { activeFileId, fileOrder } = meta as Partial<ProjectMeta>
+  const byId = new Map<string, unknown>()
+  for (const record of records) {
+    if (record && typeof record === 'object' && 'id' in record && typeof record.id === 'string') {
+      byId.set(record.id, record)
+    }
   }
-  return openDatabasePromise
+  const files: unknown[] = []
+  if (Array.isArray(fileOrder)) {
+    for (const id of fileOrder) {
+      if (typeof id !== 'string' || !byId.has(id)) continue
+      files.push(byId.get(id))
+      byId.delete(id)
+    }
+  }
+  return { activeFileId, files: [...files, ...byId.values()] }
+}
+
+async function writeProjectRecords(
+  tx: IDBPTransaction<ProjectDatabase, ['files', 'meta'], 'readwrite'>,
+  project: ShaderProject,
+) {
+  try {
+    const store = tx.objectStore(filesStore)
+    const fileOrder = project.files.map(file => file.id)
+    const nextIds = new Set(fileOrder)
+    const keys = await store.getAllKeys()
+    const removed = keys.filter(key => typeof key === 'string' && !nextIds.has(key))
+    await Promise.all([
+      ...removed.map(async key => store.delete(key)),
+      ...project.files.map(async file => store.put(file)),
+    ])
+    await tx
+      .objectStore(metaStore)
+      .put({ activeFileId: project.activeFileId, fileOrder } satisfies ProjectMeta, metaKey)
+  } catch (error) {
+    // A synchronous request failure must roll back earlier writes too.
+    try {
+      tx.abort()
+    } catch {
+      /* The transaction already aborted. */
+    }
+    throw error
+  }
 }
 
 function createIndexedDbStorage(): ShaderProjectStorage {
@@ -90,73 +110,19 @@ function createIndexedDbStorage(): ShaderProjectStorage {
     async load() {
       const db = await openProjectDatabase()
       if (!db) return undefined
-      return new Promise<unknown>((resolve, reject) => {
-        const tx = db.transaction([filesStore, metaStore], 'readonly')
-        const metaRequest = tx.objectStore(metaStore).get(metaKey)
-        const filesRequest = tx.objectStore(filesStore).getAll()
-        let meta: unknown
-        let records: unknown[] = []
-        metaRequest.onsuccess = () => {
-          meta = metaRequest.result
-        }
-        filesRequest.onsuccess = () => {
-          records = Array.isArray(filesRequest.result) ? filesRequest.result : []
-        }
-        tx.oncomplete = () => {
-          if (!meta || typeof meta !== 'object') {
-            resolve(null)
-            return
-          }
-          const { activeFileId, fileOrder } = meta as Partial<ProjectMeta>
-          const byId = new Map<string, unknown>()
-          for (const record of records) {
-            if (record && typeof record === 'object' && 'id' in record && typeof record.id === 'string') {
-              byId.set(record.id, record)
-            }
-          }
-          const ordered: unknown[] = []
-          const seen = new Set<string>()
-          if (Array.isArray(fileOrder)) {
-            for (const id of fileOrder) {
-              if (typeof id !== 'string' || seen.has(id) || !byId.has(id)) continue
-              seen.add(id)
-              ordered.push(byId.get(id))
-            }
-          }
-          for (const [id, record] of byId) {
-            if (!seen.has(id)) ordered.push(record)
-          }
-          resolve({ activeFileId, files: ordered })
-        }
-        tx.onerror = () => reject(tx.error ?? new Error('Could not read shader project from IndexedDB.'))
-        tx.onabort = () => reject(tx.error ?? new Error('Shader project read transaction was aborted.'))
-      })
+      const tx = db.transaction([filesStore, metaStore], 'readonly')
+      const [meta, records] = await Promise.all([
+        tx.objectStore(metaStore).get(metaKey),
+        tx.objectStore(filesStore).getAll(),
+        tx.done,
+      ])
+      return restoreProjectRecords(meta, Array.isArray(records) ? records : [])
     },
     async save(project) {
       const db = await openProjectDatabase()
       if (!db) throw new Error('IndexedDB is unavailable.')
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction([filesStore, metaStore], 'readwrite')
-        const store = tx.objectStore(filesStore)
-        const nextIds = new Set(project.files.map(file => file.id))
-        const keysRequest = store.getAllKeys()
-        keysRequest.onsuccess = () => {
-          for (const key of keysRequest.result) {
-            if (typeof key === 'string' && !nextIds.has(key)) store.delete(key)
-          }
-          for (const file of project.files) {
-            store.put(file)
-          }
-          const meta: ProjectMeta = {
-            activeFileId: project.activeFileId,
-            fileOrder: project.files.map(file => file.id),
-          }
-          tx.objectStore(metaStore).put(meta, metaKey)
-        }
-        tx.oncomplete = () => resolve()
-        tx.onerror = () => reject(tx.error ?? new Error('Could not save shader project to IndexedDB.'))
-        tx.onabort = () => reject(tx.error ?? new Error('Shader project write transaction was aborted.'))
-      })
+      const tx = db.transaction([filesStore, metaStore], 'readwrite')
+      await Promise.all([writeProjectRecords(tx, project), tx.done])
     },
   }
 }
@@ -214,19 +180,29 @@ function parseShaderProject(saved: unknown): ShaderProject | null {
   return null
 }
 
-function readLegacyProject(): ShaderProject | null {
+function readLegacyEntry(): { project: ShaderProject; pendingFallback: boolean } | null {
   try {
     const raw = localStorage.getItem(legacyStorageKey)
     if (!raw) return null
-    return parseShaderProject(JSON.parse(raw))
+    const parsedJson: unknown = JSON.parse(raw)
+    const project = parseShaderProject(parsedJson)
+    if (!project) return null
+    const pendingFallback =
+      typeof parsedJson === 'object' &&
+      parsedJson !== null &&
+      'fallbackPending' in parsedJson &&
+      (parsedJson as { fallbackPending?: unknown }).fallbackPending === true
+    return { project, pendingFallback }
   } catch {
     return null
   }
 }
 
-function writeLegacyProject(project: ShaderProject) {
+function writeLegacyProject(project: ShaderProject, pendingFallback = false) {
   try {
-    localStorage.setItem(legacyStorageKey, JSON.stringify(project))
+    const payload = pendingFallback ? { ...project, fallbackPending: true } : project
+    localStorage.setItem(legacyStorageKey, JSON.stringify(payload))
+    return true
   } catch {
     /* Storage may be unavailable. */
   }
@@ -264,7 +240,10 @@ function cloneProject(project: ShaderProject): ShaderProject {
 }
 
 export async function readShaderProject(storage: ShaderProjectStorage | null = defaultStorage): Promise<ShaderProject> {
-  if (storage) {
+  const legacyEntry = readLegacyEntry()
+  // If a prior save fell back to localStorage while IndexedDB failed, prefer that newer copy
+  // and migrate it before reading an older IndexedDB record.
+  if (storage && !legacyEntry?.pendingFallback) {
     try {
       const parsed = parseShaderProject(await storage.load())
       if (parsed) return parsed
@@ -272,17 +251,19 @@ export async function readShaderProject(storage: ShaderProjectStorage | null = d
       /* Fall back to legacy storage or defaults when IndexedDB is unavailable. */
     }
   }
-  const legacy = readLegacyProject()
-  if (legacy) {
+  if (legacyEntry) {
     if (storage) {
+      const revision = fallbackRevision
       try {
-        await enqueueWrite(() => storage.save(cloneProject(legacy)))
-        clearLegacyProject()
+        await enqueueWrite(async () => {
+          await storage.save(cloneProject(legacyEntry.project))
+          if (revision === fallbackRevision) clearLegacyProject()
+        })
       } catch {
         /* Keep the legacy copy if IndexedDB migration failed. */
       }
     }
-    return legacy
+    return legacyEntry.project
   }
   return defaultShaderProject()
 }
@@ -292,17 +273,61 @@ export function saveShaderProject(
   storage: ShaderProjectStorage | null = defaultStorage,
 ): Promise<void> {
   const snapshot = cloneProject(project)
+  const revision = fallbackRevision
   return enqueueWrite(async () => {
     if (storage) {
       try {
         await storage.save(snapshot)
+        if (revision === fallbackRevision) clearLegacyProject()
         return
       } catch {
         /* Fall back to localStorage when IndexedDB is unavailable. */
       }
     }
-    writeLegacyProject(snapshot)
+    if (revision === fallbackRevision) writeLegacyProject(snapshot, true)
   })
+}
+
+export function createShaderProjectAutosave(storage: ShaderProjectStorage | null = defaultStorage, delay = 350) {
+  let pending: ShaderProject | undefined
+  let inFlight: { project: ShaderProject; done: Promise<void> } | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  async function flushPending(): Promise<void> {
+    while (inFlight) await inFlight.done
+    if (!pending || timer !== undefined) return
+    const project = pending
+    pending = undefined
+    const write = {
+      project,
+      done: saveShaderProject(project, storage).finally(() => {
+        inFlight = undefined
+      }),
+    }
+    inFlight = write
+    await write.done
+  }
+
+  function flush() {
+    clearTimeout(timer)
+    timer = undefined
+    return flushPending()
+  }
+
+  return {
+    schedule(project: ShaderProject) {
+      pending = project
+      clearTimeout(timer)
+      timer = setTimeout(() => void flush(), delay)
+    },
+    flush,
+    flushOnExit() {
+      // IndexedDB may be suspended before a pending transaction can commit.
+      const latest = pending ?? inFlight?.project
+      if (latest && writeLegacyProject(latest, true)) fallbackRevision++
+      return flush()
+    },
+  }
 }
 
 export function resolveShaderFiles(project: ShaderProject, baseline: string): ShaderFile[] {
@@ -325,4 +350,38 @@ export function selectShaderModule(files: readonly ShaderFile[], activeFileId: s
   const moduleId = shaderModuleId(activeFileId, files)
   if (moduleId !== 'score') return files.filter(file => file.id === moduleId)
   return files.filter(file => file.id === 'score' || !isComparisonFile(file))
+}
+
+export function shaderModulePrograms(files: readonly ShaderFile[]) {
+  const programs = new Map<string, ReturnType<typeof assembleShaderProject>>()
+  return (fileId: string) => {
+    const id = shaderModuleId(fileId, files)
+    let program = programs.get(id)
+    if (!program) {
+      program = assembleShaderProject(selectShaderModule(files, id))
+      programs.set(id, program)
+    }
+    return program
+  }
+}
+
+export type ShaderPreviewRun = { id: number }
+
+export function createShaderPreviewQueue() {
+  let launchedSource: string | undefined
+  let seenRun: number | undefined
+  let interrupted = false
+
+  return (source: string, run: ShaderPreviewRun | undefined, visible: boolean, busy: boolean) => {
+    if (!visible) {
+      interrupted ||= busy
+      return { cancel: busy }
+    }
+    const forced = run && run.id !== seenRun
+    seenRun = run?.id
+    if (!forced && !interrupted && launchedSource === source) return {}
+    interrupted = false
+    launchedSource = source
+    return { source }
+  }
 }

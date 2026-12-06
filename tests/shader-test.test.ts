@@ -5,15 +5,14 @@ import {
   cameraBasis,
   cameraMatrix,
   createMesh,
+  dragGlobeRotation,
   EARTH_AXIS,
   EARTH_FLATTENING,
   EQUAL_EARTH_HALF_HEIGHT,
   EQUAL_EARTH_HALF_WIDTH,
   equalEarthInverse,
   equalEarthProject,
-  FOV,
   grabCenter,
-  grabRotation,
   orbitRotation,
   pickSurface,
   SurfacePicker,
@@ -25,12 +24,35 @@ import {
 import {
   decodeTerrain,
   decodeTerrainEct2Payload,
+  decodeTerrainEct3Payload,
+  ECT3_MAGIC,
   elevationAt,
   elevationPyramid,
+  extractAvifPrimaryObu,
   packRg8Levels,
+  parseEct3Header,
   poleElevations,
 } from '../src/shader-test/terrain.ts'
 import { solarPosition } from '../src/shader-test/sun.ts'
+import {
+  Av1Height10Decoder,
+  decodeEcv3Key,
+  decodeFloat16,
+  ECV3_CHUNK_BYTES,
+  ECV3_MAGIC,
+  ECV3_TPL_HEIGHT10,
+  ECV3_VERSION,
+  Ecv3ChunkCache,
+  ecv3ChunkRangeUrl,
+  ecv3TileKey,
+  readEcv3PackRange,
+  loadEcv3PackIndex,
+  reassembleEcv3AvifBlob,
+  unpackEcv3HeightBounds,
+} from '../src/shader-test/ecv3.ts'
+import { paintTilePageTable, toPackHandle } from '../src/shader-test/virtual-tiles.ts'
+import { getCachedResource } from '../src/shader-test/gpuCache.ts'
+import { PipelineCompileQueue } from '../src/shader-test/pipeline-queue.ts'
 import { contourDetail } from '../src/shader-test/contours.ts'
 import { CELL, MISSING, RADIUS, SIZE, cellAddress, tileRow, tileX, worldTiles } from '../src/shader-test/world-grid.ts'
 import {
@@ -42,21 +64,34 @@ import {
   scoreAtPalette,
   scorePalette,
 } from '../src/shader-test/score-style.ts'
-import { computedScoreLayout } from '../src/shader-test/computed-score-layout.ts'
+import {
+  computedScoreLayout,
+  decodeScorePeaks,
+  tileCells,
+  topScoreSites,
+} from '../src/shader-test/computed-score-layout.ts'
+import { SCORE_MAX } from '../src/earth-score/scoring.ts'
 import { createLayout } from '../src/earth-score/layout.ts'
 import { parseManifest } from '../src/earth-score/manifest.ts'
-import {
-  paintTilePageTable,
-  parseTilePackHeader,
-  parseTilePackIndex,
-  planetTileKey,
-  tileKey,
-} from '../src/shader-test/virtual-tiles.ts'
 
 const camera: Camera = { yaw: 0, pitch: 0, distance: 6, aspect: 1.5 }
 const mesh = createMesh()
 const close = (actual: number, expected: number, tolerance = 1e-5) =>
   assert.ok(Math.abs(actual - expected) < tolerance, `${actual} ≠ ${expected}`)
+
+test('GPU resource waits can abort independently and failed work can retry', async () => {
+  const cache = new Map<string, Promise<number>>()
+  const work = Promise.withResolvers<number>()
+  const controller = new AbortController()
+  const aborted = getCachedResource(cache, 'resource', () => work.promise, controller.signal)
+  controller.abort()
+  await assert.rejects(aborted, { name: 'AbortError' })
+  const shared = getCachedResource(cache, 'resource', () => Promise.resolve(0))
+  assert.equal(shared, work.promise)
+  work.reject(new Error('upload failed'))
+  await assert.rejects(shared, /upload failed/)
+  assert.equal(await getCachedResource(cache, 'resource', () => Promise.resolve(1)), 1)
+})
 
 test('GPU score tile batches honor manifest address order across texture banks', () => {
   const manifest = parseManifest(
@@ -89,6 +124,57 @@ test('GPU score tile batches honor manifest address order across texture banks',
   }
   assert.equal(lookup[0], MISSING)
   assert.throws(() => computedScoreLayout({ layout, chunks: chunks.slice(1) }, 256, 2), /invalid.*chunk layout/i)
+})
+
+// Mirrors publish_tilePeak in computed-scores.wgsl: one word per half tile.
+function peakWords(sites: number, peaks: { site: number; pixel: number; code: number }[]) {
+  const words = new Uint32Array(sites * 2)
+  for (const { site, pixel, code } of peaks) {
+    words[site * 2 + (pixel >>> 16)] = (((code + 1) << 16) | (65535 - (pixel & 65535))) >>> 0
+  }
+  return words
+}
+
+test('score peaks decode both tile halves and rank by score, keeping address order on ties', () => {
+  const words = peakWords(3, [
+    { site: 0, pixel: 10, code: 500 },
+    { site: 0, pixel: 70_000, code: 65_534 },
+    { site: 1, pixel: 65_535, code: 500 },
+    { site: 2, pixel: 0, code: 0 },
+  ])
+  assert.deepEqual(decodeScorePeaks(words), [
+    { address: 70_000, code: 65_534 },
+    { address: 10, code: 500 },
+    { address: tileCells + 65_535, code: 500 },
+    { address: 2 * tileCells, code: 0 },
+  ])
+  assert.deepEqual(decodeScorePeaks(new Uint32Array(6)), [])
+})
+
+test('top score sites map ranked peaks to cell centers, skip cells outside the grid, and honor the limit', () => {
+  const manifest = parseManifest(
+    JSON.parse(readFileSync(new URL('../compute-data/world/manifest.json', import.meta.url), 'utf8')),
+  )
+  const layout = createLayout(manifest)
+  const namib = layout.addressAt(15.55, -26.28)!
+  const atacama = layout.addressAt(-69.12, -24.62)!
+  const peaks = [
+    { address: atacama.address, code: SCORE_MAX },
+    { address: namib.address, code: 32_767 },
+  ]
+  const sites = topScoreSites(layout, peaks, 10)
+  assert.equal(sites.length, 2)
+  assert.deepEqual(sites[0], { ...atacama.center!, score: 1 })
+  assert.deepEqual(sites[1], { ...namib.center!, score: 32_767 / SCORE_MAX })
+  close(sites[1].latitude, -26.28, 0.05)
+  close(sites[1].longitude, 15.55, 0.05)
+  assert.deepEqual(topScoreSites(layout, peaks, 1), [sites[0]])
+
+  const outside = { locate: (address: number) => (address === 1 ? { center: null } : layout.locate(address)) }
+  assert.deepEqual(
+    topScoreSites(outside as Parameters<typeof topScoreSites>[0], [{ address: 1, code: SCORE_MAX }, ...peaks], 2),
+    sites,
+  )
 })
 
 test('top-score colors reserve the ramp for strong matches continuously without changing global normalization', () => {
@@ -336,28 +422,27 @@ test('keyboard orbit follows screen directions through poles, upside down and af
     )
 })
 
-test('arcball keeps a grabbed terrain point attached and restores its starting orientation after a loop', () => {
-  const smallMesh = createMesh(96, 48)
-  for (const distance of [1.035, 1.3, 3.8, 9])
-    for (const pitch of [-Math.PI, -Math.PI / 2, 0, Math.PI / 2, 1.8, Math.PI]) {
-      const start = { ...camera, distance, rotation: orbitRotation(orbitRotation([0, 0, 0, 1], 0.7, 0), 0, pitch) }
-      const extent = Math.min(0.7, 0.75 / (Math.tan(FOV / 2) * Math.sqrt(distance * distance - 1)))
-      const terrain = { heightAt: () => 1300, exaggeration: 20 }
-      const anchor = pickSurface((extent * 0.2) / start.aspect, extent * 0.1, start, 1, smallMesh, terrain)
-      assert.ok(anchor)
-      for (const [x, y] of [
-        [0.3, -0.4],
-        [-0.6, 0.2],
-        [0.6, 0.3],
-        [0.2, 0.1],
-      ]) {
-        const target = [(extent * x) / start.aspect, extent * y]
-        const view = { ...start, rotation: grabRotation(start, anchor.position, target[0], target[1]) }
-        const projected = project(anchor.position, view)
-        projected.forEach((value, i) => close(value, target[i], 2e-5))
-        if (x === 0.2 && y === 0.1) view.rotation.forEach((value, i) => close(value, start.rotation[i], 1e-10))
-      }
-    }
+test('production globe drag scales with altitude and restores orientation on return to grab point', () => {
+  const startRotation = orbitRotation(orbitRotation([0, 0, 0, 1], 0.4, 0), 0, 0.9)
+  const nearCam = { ...camera, distance: 1.2, rotation: startRotation }
+  const farCam = { ...camera, distance: 4.0, rotation: startRotation }
+  const returned = dragGlobeRotation(nearCam, startRotation, 0, 0, 800)
+  assert.deepEqual(returned, startRotation)
+  const nearDragged = dragGlobeRotation(nearCam, startRotation, 120, -60, 800)
+  const farDragged = dragGlobeRotation(farCam, startRotation, 120, -60, 800)
+  const nearDelta = Math.hypot(
+    nearDragged[0] - startRotation[0],
+    nearDragged[1] - startRotation[1],
+    nearDragged[2] - startRotation[2],
+    nearDragged[3] - startRotation[3],
+  )
+  const farDelta = Math.hypot(
+    farDragged[0] - startRotation[0],
+    farDragged[1] - startRotation[1],
+    farDragged[2] - startRotation[2],
+    farDragged[3] - startRotation[3],
+  )
+  assert.ok(nearDelta > 0.01 && farDelta > nearDelta * 3)
 })
 
 test('cached picking reuses surface geometry across camera moves and refreshes changed terrain settings', () => {
@@ -636,6 +721,83 @@ test('ECT2 delta-shuffled payload with coast channel round-trips elevation and c
   }
 })
 
+test('ECT3 header, AVIF mdat OBU extraction, and 10-bit payload + coast round-trip cleanly', () => {
+  const width = 4,
+    height = 2
+  const minElev = -10000,
+    maxElev = 8000
+  const samples = new Uint16Array([0, 256, 512, 1023, 128, 384, 768, 900])
+  const coasts = [10, 120, 130, 240, 12, 126, 134, 250]
+  const coastDelta = new Uint8Array(width * height)
+  for (let y = 0; y < height; y++)
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      const pred =
+        y === 0
+          ? x === 0
+            ? 128
+            : coasts[i - 1]
+          : x === 0
+            ? coasts[i - width]
+            : (coasts[i - 1] + coasts[i - width]) >> 1
+      const delta = (coasts[i] - pred) & 0xff
+      const signed = delta >= 128 ? delta - 256 : delta
+      coastDelta[i] = ((signed << 1) ^ (signed >> 31)) & 0xff
+    }
+
+  const terrain = decodeTerrainEct3Payload({
+    width,
+    height,
+    flags: 6,
+    minElev,
+    maxElev,
+    samples,
+    maxVal: 1023,
+    coastDeltaPayload: coastDelta,
+  })
+  assert.equal(terrain.stride, 4)
+  assert.equal(terrain.polarSmoothed, true)
+  for (let i = 0; i < samples.length; i++) {
+    const expected = Math.round(minElev + (samples[i] * (maxElev - minElev)) / 1023)
+    const decoded = terrain.pixels[i * 4] * 256 + terrain.pixels[i * 4 + 1] - 32768
+    assert.equal(decoded, expected)
+    assert.equal(terrain.pixels[i * 4 + 2], coasts[i])
+    assert.equal(terrain.pixels[i * 4 + 3], 255)
+  }
+
+  // Synthetic AVIF container: ftyp box (12 bytes) + mdat box (8 + 5 bytes)
+  const avif = new Uint8Array(25)
+  const avifView = new DataView(avif.buffer)
+  avifView.setUint32(0, 12, false)
+  avifView.setUint32(4, 0x66747970, false) // ftyp
+  avifView.setUint32(12, 13, false)
+  avifView.setUint32(16, 0x6d646174, false) // mdat
+  avif.set([0x12, 0x00, 0x0a, 0x0b, 0x0c], 20)
+  assert.deepEqual([...(extractAvifPrimaryObu(avif) ?? [])], [0x12, 0x00, 0x0a, 0x0b, 0x0c])
+
+  // ECT3 32-byte header parsing
+  const buf = new ArrayBuffer(32 + avif.byteLength + 10)
+  const view = new DataView(buf)
+  view.setUint32(0, ECT3_MAGIC, false)
+  view.setUint32(4, width, true)
+  view.setUint32(8, height, true)
+  view.setUint32(12, 6, true)
+  view.setFloat32(16, minElev, true)
+  view.setFloat32(20, maxElev, true)
+  view.setUint32(24, avif.byteLength, true)
+  view.setUint32(28, 10, true)
+  const hdr = parseEct3Header(buf)
+  assert.deepEqual(hdr, {
+    width,
+    height,
+    flags: 6,
+    minElev,
+    maxElev,
+    avifBytes: avif.byteLength,
+    coastZstdBytes: 10,
+  })
+})
+
 test('raycasting selects the visible surface, misses the background and follows the morph', () => {
   for (const morph of [0, 0.25, 0.5, 0.75, 1]) {
     const hit = pickSurface(0, 0, camera, morph, mesh)
@@ -724,29 +886,7 @@ test('solar time uses the UTC instant, moves westward with time and rejects inva
   assert.throws(() => solarPosition(new Date(NaN)), /Invalid solar timestamp/)
 })
 
-test('ECVT1 virtual tile pack headers and indices parse cleanly and reject invalid payloads', () => {
-  const buf = new ArrayBuffer(16 + 2 * 12)
-  const view = new DataView(buf)
-  view.setUint32(0, 0x54564345, true) // 'ECVT'
-  view.setUint32(4, 1, true)
-  view.setUint32(8, 3, true)
-  view.setUint32(12, 2, true)
-  const k0 = tileKey(0, 20, 10)
-  const k1 = tileKey(2, 140, 58)
-  view.setUint32(16, k0, true)
-  view.setUint32(20, 40, true)
-  view.setUint32(24, 12345, true)
-  view.setUint32(28, k1, true)
-  view.setUint32(32, 12385, true)
-  view.setUint32(36, 23456, true)
-
-  const header = parseTilePackHeader(buf.slice(0, 16))
-  assert.deepEqual(header, { packId: 3, count: 2 })
-  const idx = parseTilePackIndex(buf.slice(16), header!.packId, header!.count)
-  assert.deepEqual(idx.get(k0), { packId: 3, offset: 40, length: 12345 })
-  assert.deepEqual(idx.get(k1), { packId: 3, offset: 12385, length: 23456 })
-  assert.notEqual(planetTileKey(0, 1, 5, 3), planetTileKey(1, 1, 5, 3))
-
+test('paintTilePageTable paints finest resident tiles and preserves coarser fallback slots', () => {
   const page = new Uint8Array(4 * 2 * 4)
   paintTilePageTable(page, 4, 2, [
     { level: 0, tx: 0, ty: 0 },
@@ -754,8 +894,904 @@ test('ECVT1 virtual tile pack headers and indices parse cleanly and reject inval
   ])
   assert.deepEqual([...page.slice(0, 4)], [0, 0, 255, 255])
   assert.deepEqual([...page.slice(4, 8)], [1, 1, 0, 0])
+})
 
-  view.setUint32(0, 0xdeadbeef, true)
-  assert.equal(parseTilePackHeader(buf.slice(0, 16)), null)
-  assert.equal(parseTilePackHeader(new ArrayBuffer(8)), null)
+test('ECV3 pack headers, shared AVIF templates, height bounds, and OBU reassembly round-trip cleanly', async () => {
+  // Build a minimal valid ECV3 binary pack in memory with 1 template (18 bytes -> padded to 20) and 1 height10 tile.
+  const tplBytes = new Uint8Array(18)
+  tplBytes.set([0x66, 0x74, 0x79, 0x70], 0) // 'ftyp'
+  tplBytes.set([0x6d, 0x64, 0x61, 0x74], 14) // 'mdat'
+  const ilocOff = 6
+  const mdatOff = 10
+  const obu = new Uint8Array([0x12, 0x34, 0x56, 0x78, 0x9a])
+
+  const tplSectionLen = 8 + tplBytes.length + 2 // 4-byte aligned
+  const dataOff = 32 + tplSectionLen + 20
+  const packBuf = new ArrayBuffer(dataOff + obu.length)
+  const view = new DataView(packBuf)
+  const bytes = new Uint8Array(packBuf)
+
+  view.setUint32(0, ECV3_MAGIC, true)
+  view.setUint32(4, ECV3_VERSION, true)
+  view.setUint16(8, 1, true) // moon
+  view.setUint16(10, 24, true) // packId
+  view.setUint16(12, 512, true)
+  view.setUint16(14, 2, true)
+  view.setUint16(16, 24, true)
+  view.setUint16(18, 12, true)
+  view.setUint16(20, 5, true)
+  view.setUint16(22, 1, true) // tplCount
+  view.setUint32(24, 1, true) // tileCount
+
+  view.setUint16(32, ECV3_TPL_HEIGHT10, true)
+  view.setUint16(34, tplBytes.length, true)
+  view.setUint16(36, ilocOff, true)
+  view.setUint16(38, mdatOff, true)
+  bytes.set(tplBytes, 40)
+
+  const key = ecv3TileKey(1, 4, 317, 102)
+  assert.deepEqual(decodeEcv3Key(key), { kind: 1, level: 4, tx: 317, ty: 102 })
+  const meta = ((ECV3_TPL_HEIGHT10 << 24) | (35 << 16) | (74 << 8) | 0) >>> 0
+  // float16(-1024) = 0xe400, float16(2048) = 0x6800
+  const aux = ((0x6800 << 16) | 0xe400) >>> 0
+  const recOff = 32 + tplSectionLen
+  view.setUint32(recOff, key, true)
+  view.setUint32(recOff + 4, dataOff, true)
+  view.setUint32(recOff + 8, obu.length, true)
+  view.setUint32(recOff + 12, meta, true)
+  view.setUint32(recOff + 16, aux, true)
+  bytes.set(obu, dataOff)
+
+  const loaded = await loadEcv3PackIndex(toPackHandle(new Blob([packBuf])), 24, new AbortController().signal)
+  assert.ok(loaded)
+  assert.equal(loaded.pack.levelCount, 5)
+  const entry = loaded.entries.get(key)
+  assert.ok(entry)
+  assert.equal(entry.offset, dataOff)
+  assert.equal(entry.length, obu.length)
+  assert.equal(entry.quality, 74)
+  assert.equal(entry.grainAmp, 3.5)
+  assert.equal(decodeFloat16(0xe400), -1024)
+  assert.deepEqual(unpackEcv3HeightBounds(entry.aux), { loM: -1024, spanM: 2048 })
+
+  const tpl = loaded.pack.templates.get(ECV3_TPL_HEIGHT10)!
+  const rebuilt = new Uint8Array(await reassembleEcv3AvifBlob(tpl, obu).arrayBuffer())
+  const rv = new DataView(rebuilt.buffer)
+  assert.equal(rebuilt.length, tplBytes.length + obu.length)
+  assert.equal(rv.getUint32(ilocOff, false), obu.length)
+  assert.equal(rv.getUint32(mdatOff, false), obu.length + 8)
+  assert.deepEqual([...rebuilt.slice(tplBytes.length)], [...obu])
+
+  // Empty template (e.g. Earth self-contained RGBA AVIF) returns verbatim payload without patching.
+  const rawVerbatim = new Uint8Array([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70])
+  const emptyTpl = { id: 2, bytes: new Uint8Array(0), ilocOff: 0, mdatOff: 0 }
+  const verbatimRebuilt = new Uint8Array(await reassembleEcv3AvifBlob(emptyTpl, rawVerbatim).arrayBuffer())
+  assert.deepEqual([...verbatimRebuilt], [...rawVerbatim])
+})
+
+test('PipelineCompileQueue compiles eagerly by default order, drains promoted FIFO ahead of normal, and deduplicates sync fallback', async () => {
+  const started: string[] = []
+  const syncCompiled: string[] = []
+  const resolvers = new Map<string, (p: GPURenderPipeline) => void>()
+  const turns: (() => void)[] = []
+
+  const device = {
+    createRenderPipeline(desc: GPURenderPipelineDescriptor) {
+      const label = desc.label ?? ''
+      syncCompiled.push(label)
+      return { label } as unknown as GPURenderPipeline
+    },
+    createRenderPipelineAsync(desc: GPURenderPipelineDescriptor) {
+      const label = desc.label ?? ''
+      started.push(label)
+      return new Promise<GPURenderPipeline>(resolve => {
+        resolvers.set(label, resolve)
+      })
+    },
+    createComputePipeline(desc: GPUComputePipelineDescriptor) {
+      const label = desc.label ?? ''
+      syncCompiled.push(label)
+      return { label } as unknown as GPUComputePipeline
+    },
+    createComputePipelineAsync(desc: GPUComputePipelineDescriptor) {
+      const label = desc.label ?? ''
+      started.push(label)
+      return new Promise<GPUComputePipeline>(resolve => {
+        resolvers.set(label, resolve as unknown as (p: GPURenderPipeline) => void)
+      })
+    },
+  } as unknown as GPUDevice
+
+  const queue = new PipelineCompileQueue(device, {
+    maxConcurrent: 1,
+    yieldTurn: fn => {
+      turns.push(fn)
+    },
+  })
+  const flushTurns = async () => {
+    for (let i = 0; i < 4; i++) await Promise.resolve()
+    while (turns.length) {
+      turns.shift()!()
+      for (let i = 0; i < 4; i++) await Promise.resolve()
+    }
+  }
+
+  const desc = (label: string) => ({ label }) as GPURenderPipelineDescriptor
+  const pLate = queue.register(90, () => desc('late'))
+  const pMid = queue.register(50, () => desc('mid'))
+  const pEarlyA = queue.register(10, () => desc('early-a'))
+  const pEarlyB = queue.register(10, () => desc('early-b'))
+  const pUrgent = queue.register(80, () => desc('urgent'))
+  const pSync = queue.register(70, () => desc('sync-now'))
+  const pCompute = queue.registerCompute(55, () => ({ label: 'compute-bc7' }) as GPUComputePipelineDescriptor)
+
+  // Start first compilation: lowest order (10), tie-broken by registration sequence (early-a).
+  await flushTurns()
+  assert.deepEqual(started, ['early-a'])
+  assert.equal(pEarlyA.ready, false)
+
+  // Promote late first, then peek urgent (moves to back of priority queue without blocking).
+  pLate.promote()
+  assert.equal(pUrgent.peek(), undefined)
+
+  // Calling get() on a still-queued shader compiles synchronously once and removes it from the queue.
+  const syncPipe = pSync.get() as unknown as { label: string }
+  assert.equal(syncPipe.label, 'sync-now')
+  assert.equal(pSync.ready, true)
+  assert.deepEqual(syncCompiled, ['sync-now'])
+
+  // Finish early-a -> priorityQueue FIFO ('late', then 'urgent') must drain before normalQueue ('early-b', 'mid').
+  resolvers.get('early-a')!({ label: 'early-a' } as unknown as GPURenderPipeline)
+  await Promise.resolve()
+  await flushTurns()
+  assert.equal(pEarlyA.ready, true)
+  assert.deepEqual(started, ['early-a', 'late'])
+
+  resolvers.get('late')!({ label: 'late' } as unknown as GPURenderPipeline)
+  await Promise.resolve()
+  await flushTurns()
+  assert.deepEqual(started, ['early-a', 'late', 'urgent'])
+
+  resolvers.get('urgent')!({ label: 'urgent' } as unknown as GPURenderPipeline)
+  await Promise.resolve()
+  await flushTurns()
+  assert.deepEqual(started, ['early-a', 'late', 'urgent', 'early-b'])
+
+  resolvers.get('early-b')!({ label: 'early-b' } as unknown as GPURenderPipeline)
+  await Promise.resolve()
+  await flushTurns()
+  assert.deepEqual(started, ['early-a', 'late', 'urgent', 'early-b', 'mid'])
+
+  resolvers.get('mid')!({ label: 'mid' } as unknown as GPURenderPipeline)
+  await Promise.resolve()
+  await flushTurns()
+  assert.deepEqual(started, ['early-a', 'late', 'urgent', 'early-b', 'mid', 'compute-bc7'])
+
+  resolvers.get('compute-bc7')!({ label: 'compute-bc7' } as unknown as GPURenderPipeline)
+  await Promise.resolve()
+  await flushTurns()
+
+  // Every shader is ready, sync-now was never double-compiled asynchronously, and get() hits cache with no extra sync compiles.
+  assert.equal(pLate.ready, true)
+  assert.equal(pUrgent.ready, true)
+  assert.equal(pEarlyB.ready, true)
+  assert.equal(pMid.ready, true)
+  assert.equal(pCompute.ready, true)
+  assert.equal((pLate.get() as unknown as { label: string }).label, 'late')
+  assert.equal((pCompute.get() as unknown as { label: string }).label, 'compute-bc7')
+  assert.deepEqual(started, ['early-a', 'late', 'urgent', 'early-b', 'mid', 'compute-bc7'])
+  assert.deepEqual(syncCompiled, ['sync-now'])
+
+  // dispose() prevents any newly queued background work from compiling and guards late access/completion.
+  const pFail = queue.register(95, () => desc('will-fail'))
+  await flushTurns()
+  resolvers.get('will-fail') // registered; force a failure on a fresh queue below
+  queue.register(100, () => desc('after-dispose'))
+  queue.dispose()
+  await flushTurns()
+  assert.deepEqual(started, ['early-a', 'late', 'urgent', 'early-b', 'mid', 'compute-bc7', 'will-fail'])
+  assert.equal(pFail.ready, false)
+  assert.throws(() => pFail.get())
+  const postDispose = queue.register(1, () => desc('post-dispose'))
+  assert.equal(postDispose.failed, true)
+  assert.throws(() => postDispose.get())
+
+  // Async rejection marks entry failed and preserves the error reason.
+  const failErr = new Error('shader compile failed')
+  const failDevice = {
+    createRenderPipelineAsync: () => Promise.reject(failErr),
+    createRenderPipeline: () => ({ label: 'sync-fallback' }) as unknown as GPURenderPipeline,
+  } as unknown as GPUDevice
+  const failTurns: (() => void)[] = []
+  const failQueue = new PipelineCompileQueue(failDevice, {
+    maxConcurrent: 1,
+    yieldTurn: fn => failTurns.push(fn),
+  })
+  const failedHandle = failQueue.register(1, () => desc('bad'))
+  while (failTurns.length) failTurns.shift()!()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(failedHandle.failed, true)
+  assert.equal(failedHandle.error, failErr)
+  assert.equal(failedHandle.peek(), undefined)
+})
+
+test('Ecv3ChunkCache uses 64 KiB chunks, seeds chunk 0, enforces priority fetch concurrency, and drops cancelled queued fetches', async () => {
+  assert.equal(ECV3_CHUNK_BYTES, 65536)
+  assert.equal(
+    ecv3ChunkRangeUrl('https://earth-connect-assets.pages.dev/ecv3/earth/earth-ecv3-p134.ecv3?v=e1', 65536, 65536),
+    'https://earth-connect-assets.pages.dev/ecv3/earth/earth-ecv3-p134.ecv3?v=e1&r=65536-65536',
+  )
+  const fetched: { start: number; length: number }[] = []
+  const pending = new Map<number, (buf: ArrayBuffer) => void>()
+
+  const cache = new Ecv3ChunkCache({
+    maxConcurrentFetches: 1,
+    readRange: (_handle, start, length) => {
+      fetched.push({ start, length })
+      return new Promise<ArrayBuffer>(resolve => {
+        pending.set(start, resolve)
+      })
+    },
+  })
+
+  const makeChunk = (fill: number) => {
+    const out = new Uint8Array(ECV3_CHUNK_BYTES)
+    out.fill(fill)
+    return out
+  }
+
+  // Seed chunk 0 (like loadEcv3PackIndex does) -> zero network fetches and immediate hasSlice hit.
+  cache.seedChunk('moon:14', 0, makeChunk(42))
+  assert.equal(cache.hasSlice('moon:14', 100, 128), true)
+  assert.equal(cache.hasSlice('moon:14', ECV3_CHUNK_BYTES, 128), false)
+
+  const handle = toPackHandle('https://example.invalid/moon-ecv3-p14.ecv3?v=q92')
+  const ac = new AbortController()
+  const s0 = await cache.readSlice(handle, 'moon:14', 100, 4, ac.signal, 10)
+  assert.deepEqual([...s0], [42, 42, 42, 42])
+  assert.equal(fetched.length, 0)
+
+  // Start chunk 1 (occupies the single fetch slot), then queue chunks 2 (low prio), 3 (will be aborted), and 4 (high prio).
+  const p1 = cache.readSlice(handle, 'moon:14', ECV3_CHUNK_BYTES * 1 + 10, 4, ac.signal, 5)
+  const p2 = cache.readSlice(handle, 'moon:14', ECV3_CHUNK_BYTES * 2 + 10, 4, ac.signal, 50)
+  const abortMe = new AbortController()
+  const p3 = cache.readSlice(handle, 'moon:14', ECV3_CHUNK_BYTES * 3 + 10, 4, abortMe.signal, 20)
+  const p4 = cache.readSlice(handle, 'moon:14', ECV3_CHUNK_BYTES * 4 + 10, 4, ac.signal, 1)
+
+  // Upgrade chunk 2's priority to 2 (ahead of chunk 3, behind chunk 4).
+  const p2Upgraded = cache.readSlice(handle, 'moon:14', ECV3_CHUNK_BYTES * 2 + 20, 4, ac.signal, 2)
+
+  // Abort chunk 3 before it ever hits the wire -> must be dropped without fetching.
+  abortMe.abort(new Error('zoomed past'))
+  await assert.rejects(p3)
+
+  assert.deepEqual(fetched, [{ start: ECV3_CHUNK_BYTES * 1, length: ECV3_CHUNK_BYTES }])
+
+  // Finish chunk 1 -> chunk 4 (priority 1) must dispatch next, NOT chunk 2 or aborted chunk 3.
+  pending.get(ECV3_CHUNK_BYTES * 1)!(makeChunk(11).buffer)
+  assert.deepEqual([...(await p1)], [11, 11, 11, 11])
+  await Promise.resolve()
+  assert.deepEqual(
+    fetched.map(f => f.start / ECV3_CHUNK_BYTES),
+    [1, 4],
+  )
+
+  // Finish chunk 4 -> chunk 2 (upgraded priority 2) dispatches next and resolves both waiters.
+  pending.get(ECV3_CHUNK_BYTES * 4)!(makeChunk(44).buffer)
+  assert.deepEqual([...(await p4)], [44, 44, 44, 44])
+  await Promise.resolve()
+  assert.deepEqual(
+    fetched.map(f => f.start / ECV3_CHUNK_BYTES),
+    [1, 4, 2],
+  )
+
+  // Queue chunk 5 while chunk 2 is in flight, then cancelQueued() -> chunk 5 rejected without fetching, chunk 2 still completes.
+  const p5 = cache.readSlice(handle, 'moon:14', ECV3_CHUNK_BYTES * 5 + 10, 4, ac.signal, 0)
+  cache.cancelQueued()
+  await assert.rejects(p5)
+
+  pending.get(ECV3_CHUNK_BYTES * 2)!(makeChunk(22).buffer)
+  assert.deepEqual([...(await p2)], [22, 22, 22, 22])
+  assert.deepEqual([...(await p2Upgraded)], [22, 22, 22, 22])
+  await Promise.resolve()
+  assert.deepEqual(
+    fetched.map(f => f.start / ECV3_CHUNK_BYTES),
+    [1, 4, 2],
+  )
+
+  // Background prefetchSlice warms RAM chunks at low priority without blocking foreground slots,
+  // and cancelLowPriority drops unstarted prefetches when the camera moves.
+  const pfCache = new Ecv3ChunkCache({
+    maxConcurrentFetches: 2,
+    maxConcurrentPrefetches: 1,
+    readRange: (_handle, start) => {
+      fetched.push({ start, length: ECV3_CHUNK_BYTES })
+      return new Promise<ArrayBuffer>(resolve => {
+        pending.set(start, resolve)
+      })
+    },
+  })
+  fetched.length = 0
+  pending.clear()
+  pfCache.prefetchSlice(handle, 'moon:14', ECV3_CHUNK_BYTES * 10, 100, 210)
+  pfCache.prefetchSlice(handle, 'moon:14', ECV3_CHUNK_BYTES * 11, 100, 220)
+  // Only 1 prefetch runs concurrently (leaving the 2nd fetch slot free for foreground reads).
+  assert.deepEqual(
+    fetched.map(f => f.start / ECV3_CHUNK_BYTES),
+    [10],
+  )
+  // Foreground read immediately takes the reserved 2nd slot while prefetch 10 is still in flight.
+  const fg = pfCache.readSlice(handle, 'moon:14', ECV3_CHUNK_BYTES * 12, 4, ac.signal, 0)
+  assert.deepEqual(
+    fetched.map(f => f.start / ECV3_CHUNK_BYTES),
+    [10, 12],
+  )
+  // Camera moves -> cancelLowPriority drops queued prefetch 11 without aborting in-flight 10 or 12.
+  pfCache.cancelLowPriority(200)
+  pending.get(ECV3_CHUNK_BYTES * 10)!(makeChunk(10).buffer)
+  pending.get(ECV3_CHUNK_BYTES * 12)!(makeChunk(12).buffer)
+  assert.deepEqual([...(await fg)], [12, 12, 12, 12])
+  await Promise.resolve()
+  assert.equal(pfCache.hasSlice('moon:14', ECV3_CHUNK_BYTES * 10, 100), true)
+  assert.equal(pfCache.hasSlice('moon:14', ECV3_CHUNK_BYTES * 11, 100), false)
+  assert.deepEqual(
+    fetched.map(f => f.start / ECV3_CHUNK_BYTES),
+    [10, 12],
+  )
+})
+
+test('Ecv3ChunkCache handles >2 GiB offsets, rejects truncated slices, and guards clear() races', async () => {
+  const handle = toPackHandle('https://example.invalid/earth-ecv3-p000.ecv3?v=e1h')
+  const ac = new AbortController()
+
+  // Offsets >= 2 GiB must not overflow signed 32-bit shifts.
+  const largeCache = new Ecv3ChunkCache({
+    readRange: async () => new ArrayBuffer(0),
+  })
+  const chunkAt2GiB = Math.floor(2 ** 31 / ECV3_CHUNK_BYTES)
+  const chunkBytes = new Uint8Array(ECV3_CHUNK_BYTES)
+  chunkBytes[3] = 0xab
+  chunkBytes[4] = 0xcd
+  largeCache.seedChunk('earth:0', chunkAt2GiB, chunkBytes)
+  assert.equal(largeCache.hasSlice('earth:0', 2 ** 31 + 3, 2), true)
+  const hiSlice = await largeCache.readSlice(handle, 'earth:0', 2 ** 31 + 3, 2, ac.signal, 0)
+  assert.deepEqual([...hiSlice], [0xab, 0xcd])
+
+  // Truncated responses must reject instead of returning short or zero-padded slices.
+  const shortCache = new Ecv3ChunkCache({
+    readRange: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+  })
+  await assert.rejects(shortCache.readSlice(handle, 'earth:1', 0, 16, ac.signal, 0))
+
+  // Stale rejection from a pre-clear generation must not delete the new generation's inflight entry.
+  const calls: { reject: (e: unknown) => void; resolve: (b: ArrayBuffer) => void }[] = []
+  const raceCache = new Ecv3ChunkCache({
+    maxConcurrentFetches: 4,
+    readRange: () =>
+      new Promise<ArrayBuffer>((resolve, reject) => {
+        calls.push({ resolve, reject })
+      }),
+  })
+  const oldRead = raceCache.readSlice(handle, 'earth:2', 0, 4, ac.signal, 0)
+  raceCache.clear()
+  const newRead1 = raceCache.readSlice(handle, 'earth:2', 0, 4, ac.signal, 0)
+  calls[0].reject(new Error('old generation aborted'))
+  await assert.rejects(oldRead)
+  // A second caller for the same key must attach to newRead1 rather than starting a 3rd network fetch.
+  const newRead2 = raceCache.readSlice(handle, 'earth:2', 0, 4, ac.signal, 0)
+  assert.equal(calls.length, 2)
+  const goodChunk = new Uint8Array(ECV3_CHUNK_BYTES)
+  goodChunk.set([9, 8, 7, 6])
+  calls[1].resolve(goodChunk.buffer)
+  assert.deepEqual([...(await newRead1)], [9, 8, 7, 6])
+  assert.deepEqual([...(await newRead2)], [9, 8, 7, 6])
+})
+
+test('Av1Height10Decoder settles zero-output flush and closes frames when flush rejects', async () => {
+  const g = globalThis as unknown as {
+    VideoDecoder?: unknown
+    EncodedVideoChunk?: unknown
+  }
+  const origVD = g.VideoDecoder
+  const origEVC = g.EncodedVideoChunk
+  let mode: 'zero-output' | 'output-then-reject' = 'zero-output'
+  let closedFrames = 0
+
+  class FakeEncodedVideoChunk {
+    init: { type: string; timestamp: number; data: Uint8Array }
+    constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+      this.init = init
+    }
+  }
+  class FakeVideoDecoder {
+    state = 'configured'
+    private onOutput: (f: { format: string; close: () => void }) => void
+    constructor(init: { output: (f: { format: string; close: () => void }) => void }) {
+      this.onOutput = init.output
+    }
+    configure() {}
+    decode() {
+      if (mode === 'output-then-reject') {
+        this.onOutput({
+          format: 'I420P10',
+          close: () => {
+            closedFrames++
+          },
+        })
+      }
+    }
+    async flush() {
+      if (mode === 'output-then-reject') throw new Error('flush failed after output')
+    }
+    close() {
+      this.state = 'closed'
+    }
+  }
+
+  g.VideoDecoder = FakeVideoDecoder
+  g.EncodedVideoChunk = FakeEncodedVideoChunk
+  try {
+    const decoder = new Av1Height10Decoder(512, 1)
+    const ac = new AbortController()
+    // Zero-output flush must resolve cleanly to null rather than hanging the worker chain.
+    mode = 'zero-output'
+    assert.equal(await decoder.decode(new Uint8Array([1, 2, 3]), ac.signal), null)
+    // Output delivered before flush() rejects must still be closed in finally.
+    mode = 'output-then-reject'
+    assert.equal(await decoder.decode(new Uint8Array([4, 5, 6]), ac.signal), null)
+    assert.equal(closedFrames, 1)
+    decoder.destroy()
+  } finally {
+    g.VideoDecoder = origVD
+    g.EncodedVideoChunk = origEVC
+  }
+})
+
+test('CDN worker handles HEAD chunk lengths, R2 InvalidRange 416 with CORS, and bounded chunk caching', async () => {
+  const workerMod = (await import('../cdn/public/_worker.js')) as {
+    default: {
+      fetch: (
+        req: Request,
+        env: { EARTH_ASSETS: unknown },
+        ctx: { waitUntil: (p: Promise<unknown>) => void },
+      ) => Promise<Response>
+    }
+  }
+  const worker = workerMod.default
+  const cacheStore = new Map<string, Response>()
+  const g = globalThis as unknown as { caches?: unknown }
+  const origCaches = g.caches
+  g.caches = {
+    default: {
+      match: async (req: Request) => cacheStore.get(req.url)?.clone(),
+      put: async (req: Request, res: Response) => {
+        cacheStore.set(req.url, res)
+      },
+    },
+  }
+
+  const fileBytes = new Uint8Array(600_000)
+  for (let i = 0; i < fileBytes.length; i++) fileBytes[i] = i & 255
+  let r2GetCalls = 0
+  const bucket = {
+    head: async (key: string) =>
+      key === 'ecv3/moon/moon-ecv3-p00.ecv3' ? { size: fileBytes.length, httpEtag: '"etag-1"' } : null,
+    get: async (key: string, opts?: { range?: { offset: number; length?: number } }) => {
+      if (key !== 'ecv3/moon/moon-ecv3-p00.ecv3') return null
+      r2GetCalls++
+      const off = opts?.range?.offset ?? 0
+      if (off >= fileBytes.length) throw new Error('The requested range is not satisfiable (InvalidRange)')
+      const len =
+        opts?.range?.length !== undefined ? Math.min(opts.range.length, fileBytes.length - off) : fileBytes.length - off
+      const slice = fileBytes.subarray(off, off + len)
+      return {
+        size: fileBytes.length,
+        httpEtag: '"etag-1"',
+        range: { offset: off, length: len },
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(slice)
+            controller.close()
+          },
+        }),
+      }
+    },
+  }
+  const pending: Promise<unknown>[] = []
+  const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) }
+  const drainPending = async () => {
+    while (pending.length > 0) {
+      const batch = pending.splice(0, pending.length)
+      await Promise.all(batch)
+    }
+  }
+
+  try {
+    // HEAD on ?r= returns chunk length, not full pack size.
+    const headChunk = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=0-65536', {
+        method: 'HEAD',
+      }),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(headChunk.status, 200)
+    assert.equal(headChunk.headers.get('Content-Length'), '65536')
+
+    // R2 InvalidRange past EOF returns 416 with CORS and Content-Range instead of 500.
+    const oob = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=999999-65536'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(oob.status, 416)
+    assert.equal(oob.headers.get('Access-Control-Allow-Origin'), '*')
+    assert.equal(oob.headers.get('Content-Range'), `bytes */${fileBytes.length}`)
+
+    // Open-ended Range streams as 206 without inserting into the bounded chunk cache.
+    const openRange = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h', {
+        headers: { Range: 'bytes=1000-' },
+      }),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(openRange.status, 206)
+    await openRange.arrayBuffer()
+    await drainPending()
+    assert.equal(cacheStore.size, 0)
+
+    // Cold aligned 64 KiB miss reads a 256 KiB aligned slab in 1 R2 read and warms sibling chunks.
+    r2GetCalls = 0
+    const goodChunk = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=65536-65536'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(goodChunk.status, 200)
+    assert.equal(goodChunk.headers.get('Cache-Status'), 'EarthConnect; fwd=miss')
+    const chunk1Bytes = new Uint8Array(await goodChunk.arrayBuffer())
+    assert.equal(chunk1Bytes.byteLength, 65536)
+    assert.deepEqual(chunk1Bytes.subarray(0, 16), fileBytes.subarray(65536, 65552))
+    await drainPending()
+    assert.equal(r2GetCalls, 1)
+    assert.equal(cacheStore.size, 4)
+
+    // Adjacent chunk in the same 256 KiB slab is now a warm edge hit (0 R2 reads).
+    const siblingHit = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=131072-65536'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(siblingHit.status, 200)
+    assert.equal(siblingHit.headers.get('Cache-Status'), 'EarthConnect; hit')
+    assert.equal((await siblingHit.arrayBuffer()).byteLength, 65536)
+    assert.equal(r2GetCalls, 1)
+
+    // Chunk 0 miss streams chunk 0 immediately and warms follow-up chunks in waitUntil.
+    cacheStore.clear()
+    r2GetCalls = 0
+    const chunk0Res = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=0-65536'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(chunk0Res.status, 200)
+    assert.equal((await chunk0Res.arrayBuffer()).byteLength, 65536)
+    await drainPending()
+    assert.equal(r2GetCalls, 2) // 1 for chunk 0 + 1 coalesced follow-up read for chunks 1..9
+    assert.equal(cacheStore.size, Math.ceil(fileBytes.length / 65536))
+
+    // ?warm= returns 204 immediately, skips cached chunks, and coalesces missing spans.
+    cacheStore.clear()
+    r2GetCalls = 0
+    const warmRes = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&warm=1,2,4,8'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(warmRes.status, 204)
+    assert.equal(warmRes.headers.get('Access-Control-Allow-Origin'), '*')
+    await drainPending()
+    assert.equal(r2GetCalls, 2) // [1..4] coalesced + [8]
+    const warmed4 = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=262144-65536'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(warmed4.status, 200)
+    assert.equal(warmed4.headers.get('Cache-Status'), 'EarthConnect; hit')
+    assert.equal(r2GetCalls, 2)
+
+    // Invalid ?warm= returns 400 with CORS.
+    const badWarm = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&warm=abc'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(badWarm.status, 400)
+    assert.equal(badWarm.headers.get('Access-Control-Allow-Origin'), '*')
+
+    // Transient R2 read failure retries once and succeeds transparently.
+    cacheStore.clear()
+    let transientCalls = 0
+    const flakyBucket = {
+      head: bucket.head,
+      get: async (key: string, opts?: { range?: { offset: number; length?: number } }) => {
+        if (++transientCalls === 1) throw new Error('R2 internal timeout')
+        return bucket.get(key, opts)
+      },
+    }
+    const recovered = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=131072-65536'),
+      { EARTH_ASSETS: flakyBucket },
+      ctx,
+    )
+    assert.equal(recovered.status, 200)
+    assert.equal(transientCalls, 2)
+    assert.equal((await recovered.arrayBuffer()).byteLength, 65536)
+    await drainPending()
+
+    // Persistent R2 failure on an in-bounds range returns 503 with CORS, never a bogus 416.
+    const brokenGetBucket = {
+      head: bucket.head,
+      get: async () => {
+        throw new Error('R2 internal timeout')
+      },
+    }
+    const validRangeErr = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=0-32768'),
+      { EARTH_ASSETS: brokenGetBucket },
+      ctx,
+    )
+    assert.equal(validRangeErr.status, 503)
+    assert.equal(validRangeErr.headers.get('Access-Control-Allow-Origin'), '*')
+    assert.equal(validRangeErr.headers.get('Retry-After'), '1')
+
+    // Complete R2 outage returns 503 with CORS instead of throwing an uncaught 1101.
+    const outageBucket = {
+      head: async () => {
+        throw new Error('R2 unreachable')
+      },
+      get: async () => {
+        throw new Error('R2 unreachable')
+      },
+    }
+    const outageRes = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/manifest.json'),
+      { EARTH_ASSETS: outageBucket },
+      ctx,
+    )
+    assert.equal(outageRes.status, 503)
+    assert.equal(outageRes.headers.get('Access-Control-Allow-Origin'), '*')
+    const v2OutageRes = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/manifest-v2.json'),
+      { EARTH_ASSETS: outageBucket },
+      ctx,
+    )
+    assert.equal(v2OutageRes.status, 503)
+    assert.equal(v2OutageRes.headers.get('Access-Control-Allow-Origin'), '*')
+  } finally {
+    g.caches = origCaches
+  }
+})
+
+test('readEcv3PackRange retries TTFB timeouts and 503s once without aborting slow bodies or retrying 404/416', async () => {
+  const origFetch = globalThis.fetch
+  const handle = toPackHandle('https://earth-connect-assets.pages.dev/ecv3/earth/earth-ecv3-p233.ecv3?v=e1h')
+  const payload = new Uint8Array([1, 2, 3, 4])
+  try {
+    // 1. Hung TTFB on attempt 1 aborts at ttfbTimeoutMs and recovers on retry.
+    let attempts = 0
+    let firstAborted = false
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+      attempts++
+      if (attempts === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            firstAborted = true
+            reject(init.signal?.reason)
+          })
+        })
+      }
+      return Promise.resolve(new Response(payload, { status: 200 }))
+    }) as typeof fetch
+
+    const buf1 = await readEcv3PackRange(handle, 0, 4, new AbortController().signal, {
+      ttfbTimeoutMs: 20,
+      retryTtfbTimeoutMs: 100,
+      retryDelayMs: 5,
+    })
+    assert.equal(firstAborted, true)
+    assert.equal(attempts, 2)
+    assert.deepEqual(new Uint8Array(buf1), payload)
+
+    // 2. Transient 503 retries once and succeeds.
+    attempts = 0
+    globalThis.fetch = (() => {
+      attempts++
+      return Promise.resolve(
+        new Response(attempts === 1 ? 'unavailable' : payload, { status: attempts === 1 ? 503 : 200 }),
+      )
+    }) as typeof fetch
+    const buf2 = await readEcv3PackRange(handle, 65536, 4, new AbortController().signal, {
+      ttfbTimeoutMs: 50,
+      retryTtfbTimeoutMs: 100,
+      retryDelayMs: 5,
+    })
+    assert.equal(attempts, 2)
+    assert.deepEqual(new Uint8Array(buf2), payload)
+
+    // 3. Permanent 404 does not retry.
+    attempts = 0
+    globalThis.fetch = (() => {
+      attempts++
+      return Promise.resolve(new Response('not found', { status: 404 }))
+    }) as typeof fetch
+    await assert.rejects(
+      readEcv3PackRange(handle, 0, 4, new AbortController().signal, {
+        ttfbTimeoutMs: 50,
+        retryTtfbTimeoutMs: 100,
+        retryDelayMs: 5,
+      }),
+      /\(404\)/,
+    )
+    assert.equal(attempts, 1)
+
+    // 4. Slow body download after headers arrive within TTFB is NOT aborted by the TTFB timer.
+    attempts = 0
+    globalThis.fetch = (() => {
+      attempts++
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => {
+          await new Promise(resolve => setTimeout(resolve, 45))
+          return payload.buffer.slice(0)
+        },
+      } as Response)
+    }) as typeof fetch
+    const buf4 = await readEcv3PackRange(handle, 0, 4, new AbortController().signal, {
+      ttfbTimeoutMs: 20,
+      retryTtfbTimeoutMs: 100,
+      retryDelayMs: 5,
+    })
+    assert.equal(attempts, 1)
+    assert.deepEqual(new Uint8Array(buf4), payload)
+
+    // 5. Hedged request races a slow primary without aborting it early; faster hedge wins and cancels primary.
+    attempts = 0
+    firstAborted = false
+    let hedgeCacheMode: RequestCache | undefined
+    const hedgePayload = new Uint8Array([9, 8, 7, 6])
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+      attempts++
+      if (attempts === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            firstAborted = true
+            reject(init.signal?.reason)
+          })
+        })
+      }
+      hedgeCacheMode = init?.cache
+      return Promise.resolve(new Response(hedgePayload, { status: 200 }))
+    }) as typeof fetch
+    const buf5 = await readEcv3PackRange(handle, 0, 4, new AbortController().signal, {
+      hedgeDelayMs: 15,
+      ttfbTimeoutMs: 200,
+      retryTtfbTimeoutMs: 200,
+    })
+    assert.equal(attempts, 2)
+    assert.equal(firstAborted, true)
+    assert.equal(hedgeCacheMode, 'no-store')
+    assert.deepEqual(new Uint8Array(buf5), hedgePayload)
+
+    // 6. If primary finishes after hedge starts but before hedge responds, primary wins and aborts hedge.
+    attempts = 0
+    let hedgeAborted = false
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+      attempts++
+      if (attempts === 1) {
+        return new Promise<Response>(resolve => {
+          setTimeout(() => resolve(new Response(payload, { status: 200 })), 30)
+        })
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          hedgeAborted = true
+          reject(init.signal?.reason)
+        })
+      })
+    }) as typeof fetch
+    const buf6 = await readEcv3PackRange(handle, 0, 4, new AbortController().signal, {
+      hedgeDelayMs: 10,
+      ttfbTimeoutMs: 200,
+      retryTtfbTimeoutMs: 200,
+    })
+    assert.equal(attempts, 2)
+    assert.equal(hedgeAborted, true)
+    assert.deepEqual(new Uint8Array(buf6), payload)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('formatEcv3ProfileReport summarizes TTFB percentiles, retries, hedges, queue wait, and failures', async () => {
+  const { formatEcv3ProfileReport } = await import('../src/shader-test/ecv3NetProfiler.ts')
+  const report = formatEcv3ProfileReport({
+    windowMs: 2000,
+    chunkOk: 10,
+    chunkRetried: 2,
+    chunkRecovered: 1,
+    chunkHedges: 3,
+    chunkHedgeWins: 2,
+    chunkTimeouts: 1,
+    chunkAborted: 0,
+    chunkErrors: 1,
+    errorCounts: new Map([
+      ['ttfb-timeout(2500ms)', 1],
+      ['http-503', 1],
+    ]),
+    ttfbOkMs: [40, 50, 120, 480, 620, 910],
+    ttfbHitMs: [40, 50],
+    ttfbMissMs: [480, 620, 910],
+    bodyMs: [8, 12, 24],
+    queueWaitMs: [0, 5, 180],
+    tileOk: 6,
+    tileRamHits: 2,
+    tileErrors: 1,
+    tileAborted: 0,
+    tileTotalMs: [30, 520, 960],
+    tileNetMs: [500, 920],
+    tileDecodeMs: [20, 40],
+    packOk: 1,
+    packErrors: 0,
+    packMs: [340],
+    backoffCount: 1,
+    edgeWarmBeacons: 2,
+    edgeWarmChunks: 14,
+  })
+  assert.match(
+    report,
+    /\[Earth Connect ECV3\] 2\.0s \| 12 chunk attempts \(10 ok, 3 hedge \(2 won\), 2 retry \(1 ok\), 1 ttfb-timeout, 1 err\)/,
+  )
+  assert.match(report, /edge-warm 14ch \(2 req\)/)
+  assert.match(report, /TTFB \(all ok\)/)
+  assert.match(report, /TTFB \(cdn hit\)/)
+  assert.match(report, /TTFB \(cdn miss\)/)
+  assert.match(report, /Chunk queue wait/)
+  assert.match(report, /Tile end-to-end/)
+  assert.match(report, /Failures: 1 ttfb-timeout\(2500ms\), 1 http-503/)
+})
+
+test('Ecv3EdgeWarmer batches, sorts, deduplicates, and skips resident chunks', async () => {
+  const { Ecv3EdgeWarmer, ecv3WarmChunksUrl } = await import('../src/shader-test/ecv3RangeFetch.ts')
+  const sent: { url: string; chunks: readonly number[] }[] = []
+  const warmer = new Ecv3EdgeWarmer((url, chunks) => sent.push({ url, chunks }), 10)
+  const handle = toPackHandle('https://earth-connect-assets.pages.dev/ecv3/earth/earth-ecv3-p233.ecv3?v=e1h')
+  const resident = new Set(['earth:233:3'])
+
+  warmer.enqueue(handle, 'earth:233', 5, 6, key => resident.has(key))
+  warmer.enqueue(handle, 'earth:233', 2, 5, key => resident.has(key))
+  warmer.flush()
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].chunks, [2, 4, 5, 6])
+  assert.equal(
+    ecv3WarmChunksUrl(sent[0].url, sent[0].chunks),
+    'https://earth-connect-assets.pages.dev/ecv3/earth/earth-ecv3-p233.ecv3?v=e1h&warm=2,4,5,6',
+  )
+
+  // Re-enqueuing the same non-resident chunks within TTL sends nothing.
+  warmer.enqueue(handle, 'earth:233', 2, 6, key => resident.has(key))
+  warmer.flush()
+  assert.equal(sent.length, 1)
+
+  // If chunk 3 leaves RAM later, only chunk 3 is sent.
+  warmer.enqueue(handle, 'earth:233', 2, 6, () => false)
+  warmer.flush()
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1].chunks, [3])
+  warmer.destroy()
 })

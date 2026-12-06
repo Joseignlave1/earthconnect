@@ -7,6 +7,10 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 node_modules
 dist
 dist-pages
@@ -29,14 +33,24 @@ exports/
 
 # Local copies of the pinned CDN release and terrain preparation output
 /compute-data/world/chunk-*.zst
+/compute-data/planetary/*.ecp1
 /public/textures/earth-blue-marble.jpg
 /public/textures/earth-elevation.png
 /public/textures/earth-terrain.bin
 /public/textures/earth-tiles-*.bin
+/public/textures/mars-albedo.avif
 /public/textures/mars-albedo.webp
 /public/textures/mars-terrain.bin
 /public/textures/mars-tiles-*.bin
+/public/textures/moon-albedo.avif
 /public/textures/moon-albedo.webp
 /public/textures/moon-terrain.bin
 /public/textures/moon-tiles-*.bin
+/public/textures/nasa-deep-star-map.avif
 /public/textures/nasa-deep-star-map.webp
+/public/textures/*.bc7
+
+# Assistant proxy (Cloudflare Worker): local secrets and wrangler state
+.dev.vars*
+!.dev.vars.example
+.wrangler/
