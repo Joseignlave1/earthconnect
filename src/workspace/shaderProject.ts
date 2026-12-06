@@ -144,7 +144,7 @@ function addExamples(files: ProjectFile[], newProject = false): ProjectFile[] {
         id: file.id,
         name,
         source: null,
-        ...(!newProject && file.id === helloWorldExample.id && { closed: true }),
+        ...((newProject || file.id === helloWorldExample.id) && { closed: true }),
       }
     })
   return [...files, ...additions]
@@ -218,7 +218,7 @@ function clearLegacyProject() {
 
 export function defaultShaderProject(): ShaderProject {
   return {
-    files: addExamples([{ id: 'score', name: 'score.wgsl', source: null }], true),
+    files: addExamples([{ id: 'score', name: 'score.wgsl', source: null, closed: true }], true),
     activeFileId: helloWorldExample.id,
   }
 }
@@ -332,6 +332,50 @@ export function createShaderProjectAutosave(storage: ShaderProjectStorage | null
 
 export function resolveShaderFiles(project: ShaderProject, baseline: string): ShaderFile[] {
   return project.files.map(file => ({ ...file, source: file.source ?? defaultShaderSource(file.id, baseline) }))
+}
+
+export function isBuiltInShaderFile(id: string): boolean {
+  return id === 'score' || examples.some(example => example.id === id)
+}
+
+function replacementActiveFileId(
+  project: ShaderProject,
+  id: string,
+  remaining: readonly ProjectFile[],
+  fallbackToAny: boolean,
+): string {
+  if (project.activeFileId !== id) return project.activeFileId
+  const visible = project.files.filter(file => !file.closed)
+  const visibleIndex = visible.findIndex(file => file.id === id)
+  const neighbor = visibleIndex >= 0 ? (visible[visibleIndex + 1] ?? visible[visibleIndex - 1]) : undefined
+  const replacement =
+    neighbor ??
+    (fallbackToAny
+      ? (remaining.find(file => !file.closed) ?? remaining.find(file => file.id === 'score') ?? remaining[0])
+      : undefined)
+  return replacement ? replacement.id : project.activeFileId
+}
+
+export function appendProjectFile(
+  project: ShaderProject,
+  file: { id: string; name: string; source: string; kind: ShaderFileKind },
+  open: boolean,
+): ShaderProject {
+  const entry = open ? file : { ...file, closed: true }
+  return { activeFileId: open ? file.id : project.activeFileId, files: [...project.files, entry] }
+}
+
+export function closeProjectFile(project: ShaderProject, id: string): ShaderProject | undefined {
+  if (!project.files.some(file => !file.closed && file.id === id)) return undefined
+  const files = project.files.map(file => (file.id === id ? { ...file, closed: true } : file))
+  return { activeFileId: replacementActiveFileId(project, id, files, false), files }
+}
+
+export function removeProjectFile(project: ShaderProject, id: string): ShaderProject | undefined {
+  if (isBuiltInShaderFile(id)) return undefined
+  if (!project.files.some(file => file.id === id)) return undefined
+  const files = project.files.filter(file => file.id !== id)
+  return { activeFileId: replacementActiveFileId(project, id, files, true), files }
 }
 
 export function defaultShaderSource(fileId: string, baseline: string): string {

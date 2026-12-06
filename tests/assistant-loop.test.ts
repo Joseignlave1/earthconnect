@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
+import { attachChatPersistence, type ChatStorage, type PersistedChat } from '../src/assistant/chat/chatPersistence.ts'
 import { createChatStore } from '../src/assistant/chat/chatStore.ts'
 import { ModelError } from '../src/assistant/chat/modelClient.ts'
 import { createOpenAIResponsesConversation } from '../src/assistant/chat/providers/openaiResponses.ts'
@@ -83,12 +84,12 @@ test('the provider sends the whole conversation with function tools and streams 
     tools: [{ type: 'function', ...tools[0], strict: false }],
     stream: true,
     include: ['reasoning.encrypted_content'],
-    parallel_tool_calls: false,
+    parallel_tool_calls: true,
   })
   assert.equal('model' in request.body, false, 'the proxy chooses the model')
 })
 
-test('output items, reasoning included, go back unchanged; old long tool results are compacted', async () => {
+test('output items, reasoning included, stay intact across normal turns for prefix caching and compact when huge', async () => {
   const { sent, send } = fakeProxy([toolReply('read_shader_files', {}), textReply('Done.'), textReply('Again.')])
   const conversation = createOpenAIResponsesConversation({ url: 'http://proxy', fetch: send })
   const signal = new AbortController().signal
@@ -115,7 +116,54 @@ test('output items, reasoning included, go back unchanged; old long tool results
     third.map(item => item.type ?? 'user'),
     ['user', 'reasoning', 'function_call', 'function_call_output', 'message', 'user'],
   )
-  assert.match(String(third[3].output), /removed to save context/)
+  assert.equal(third[3].output, longResult, 'normal multi-turn history preserves prefix for prompt caching')
+
+  const compactOutput = [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first' }] },
+    { type: 'compaction', encrypted_content: 'opaque-compact' },
+  ]
+  const byTokens = fakeProxy([
+    textReply('First reply.'),
+    Response.json({ object: 'response.compaction', output: compactOutput }),
+    textReply('Second reply.'),
+  ])
+  const tokenCompacting = createOpenAIResponsesConversation({
+    url: 'http://proxy/v1/responses',
+    fetch: byTokens.send,
+    compactInputTokens: 100,
+  })
+  tokenCompacting.addUserMessage('first')
+  for await (const _ of tokenCompacting.stream({ instructions: 'Be brief.', tools: [] }, signal)) void _
+  tokenCompacting.addUserMessage('second')
+  for await (const _ of tokenCompacting.stream({ instructions: 'Be brief.', tools: [] }, signal)) void _
+  assert.equal(byTokens.sent[1].url, 'http://proxy/v1/responses/compact')
+  assert.deepEqual(byTokens.sent[1].body, {
+    instructions: 'Be brief.',
+    input: [
+      { role: 'user', content: 'first' },
+      { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'First reply.' }] },
+    ],
+  })
+  assert.equal(byTokens.sent[2].url, 'http://proxy/v1/responses')
+  assert.deepEqual(byTokens.sent[2].body.input, [...compactOutput, { role: 'user', content: 'second' }])
+
+  const fallback = fakeProxy([
+    toolReply('read_shader_files', {}),
+    new Response('not found', { status: 404 }),
+    textReply('Done.'),
+  ])
+  const compacting = createOpenAIResponsesConversation({
+    url: 'http://proxy/v1/responses',
+    fetch: fallback.send,
+    compactHistoryChars: 1000,
+  })
+  compacting.addUserMessage('read my files')
+  for await (const _ of compacting.stream(request, signal)) void _
+  compacting.addToolResult('call_1', longResult)
+  for await (const _ of compacting.stream(request, signal)) void _
+  assert.equal(fallback.sent[1].url, 'http://proxy/v1/responses/compact')
+  const compacted = fallback.sent[2].body.input as { type?: string; output?: string }[]
+  assert.match(String(compacted[3].output), /removed to save context/)
 })
 
 test('proxy errors, failed responses and cut streams become readable ModelErrors, leaving history unchanged', async () => {
@@ -180,10 +228,16 @@ test('the loop runs the tool the model asks for, sends back its result and strea
   assert.equal(reply.role, 'assistant')
   if (reply.role !== 'assistant') return
   assert.equal(reply.status, 'done')
-  assert.deepEqual(reply.parts, [
-    { kind: 'tool', callId: 'call_1', name: 'read_shader_files', status: 'ok', detail: undefined },
-    { kind: 'text', text: 'Your file is empty.' },
-  ])
+  const toolPart = reply.parts[0]
+  assert.equal(toolPart.kind, 'tool')
+  if (toolPart.kind !== 'tool') return
+  assert.equal(toolPart.callId, 'call_1')
+  assert.equal(toolPart.name, 'read_shader_files')
+  assert.equal(toolPart.status, 'ok')
+  assert.equal(toolPart.detail, undefined)
+  assert.deepEqual(toolPart.input, { fileIds: ['score'] })
+  assert.equal((toolPart.output as { ok?: boolean })?.ok, true)
+  assert.deepEqual(reply.parts[1], { kind: 'text', text: 'Your file is empty.' })
   const output = (sent[1].body.input as { type?: string; output?: string }[]).at(-1)
   assert.equal(output?.type, 'function_call_output')
   const result = JSON.parse(String(output?.output))
@@ -302,8 +356,13 @@ test('tools offered depend on what the workspace supports, and the reference is 
     withSites.some(tool => tool.name === 'rank_regions'),
     true,
   )
+  const instructions = buildInstructions(host)
   assert.match(buildInstructions(null), /still loading/)
-  assert.match(buildInstructions(host), /EarthCell measurement fields/)
+  assert.match(instructions, /EarthCell measurement fields/)
+  assert.ok(
+    instructions.indexOf('WGSL reference:') < instructions.indexOf('Project files right now:'),
+    'static WGSL reference precedes the dynamic file list to preserve prompt prefix caching',
+  )
 })
 
 const editScore = (newText: string, baseVersion = sourceVersion('fn score() {}'), fileId = 'score') => ({
@@ -408,4 +467,287 @@ test('stopping while an edit waits for approval cancels it and keeps the convers
     item => item.type === 'function_call_output',
   )
   assert.match(JSON.parse(String(outputs[0].output)).error.message, /stopped the reply/)
+})
+
+test('clearing while an edit waits for approval does not leak stale tool outputs into the next conversation', async () => {
+  const written: string[] = []
+  const { sent, store } = editLoop([toolReply('edit_shader', editScore('x')), textReply('Fresh start.')], written)
+  const sending = store.send('change it')
+  await waitFor(store, state => Boolean(awaitingTool(state)))
+  store.clear()
+  await sending
+  await store.send('new question')
+  assert.deepEqual(written, [])
+  assert.deepEqual(sent[1].body.input, [{ role: 'user', content: 'new question' }])
+})
+
+test('deleting a user custom file waits for approval, while assistant-created files delete directly', async () => {
+  const host = fakeHost()
+  host.createFile('existing.wgsl', 'shader', 'fn score() {}')
+  const { sent, send } = fakeProxy([
+    toolReply('delete_shader', { fileId: 'created-1' }, 'd1'),
+    toolReply('create_shader', { name: 'temp.wgsl', source: 'fn score() {}' }, 'c1'),
+    toolReply('delete_shader', { fileId: 'created-1' }, 'd2'),
+    textReply('Cleaned up.'),
+  ])
+  const loop = createToolLoop({
+    conversation: createOpenAIResponsesConversation({ url: 'http://proxy', fetch: send }),
+    getHost: () => host,
+  })
+  const store = createChatStore()
+  store.setResponder(loop.respond, loop.reset)
+  const sending = store.send('delete existing.wgsl and clean up')
+  await waitFor(store, state => Boolean(awaitingTool(state)))
+  const part = awaitingTool(store.getSnapshot())
+  assert.deepEqual(part?.kind === 'tool' && part.confirmation, {
+    action: 'delete',
+    fileName: 'existing.wgsl',
+    edits: [],
+  })
+  assert.ok(host.readFile('created-1'), 'user file stays until approved')
+  store.answer('d1', 'apply')
+  await sending
+  assert.equal(host.readFile('created-1'), undefined)
+  assert.equal(lastToolOutput(sent, 1).ok, true)
+  assert.equal(lastToolOutput(sent, 3).ok, true)
+})
+
+test('skipping a file deletion keeps the file and tells the model', async () => {
+  const host = fakeHost()
+  host.createFile('keep.wgsl', 'shader', 'fn score() {}')
+  const { sent, send } = fakeProxy([toolReply('delete_shader', { fileId: 'created-1' }, 'd1'), textReply('Kept it.')])
+  const loop = createToolLoop({
+    conversation: createOpenAIResponsesConversation({ url: 'http://proxy', fetch: send }),
+    getHost: () => host,
+  })
+  const store = createChatStore()
+  store.setResponder(loop.respond, loop.reset)
+  const sending = store.send('delete keep.wgsl')
+  await waitFor(store, state => Boolean(awaitingTool(state)))
+  store.answer('d1', 'skip')
+  await sending
+  assert.ok(host.readFile('created-1'))
+  const output = lastToolOutput(sent, 1)
+  assert.equal(output.error.code, 'CANCELLED')
+  assert.match(output.error.message, /did not want to delete keep\.wgsl/)
+})
+
+test('chat store tracks context token usage, compaction count, and clears it on reset', async () => {
+  const { send } = fakeProxy([
+    textReply('First.'),
+    Response.json({
+      object: 'response.compaction',
+      output: [{ type: 'compaction', encrypted_content: 'opaque' }],
+    }),
+    textReply('Second.'),
+  ])
+  const loop = createToolLoop({
+    conversation: createOpenAIResponsesConversation({
+      url: 'http://proxy/v1/responses',
+      fetch: send,
+      compactInputTokens: 100,
+    }),
+    getHost: () => fakeHost(),
+  })
+  const store = createChatStore()
+  store.setResponder(loop.respond, loop.reset)
+  assert.equal(store.getSnapshot().context, undefined)
+
+  await store.send('one')
+  assert.deepEqual(store.getSnapshot().context, {
+    usedTokens: 120,
+    limitTokens: 100,
+    cachedTokens: 100,
+    compactedCount: 0,
+  })
+
+  await store.send('two')
+  assert.deepEqual(store.getSnapshot().context, {
+    usedTokens: 120,
+    limitTokens: 100,
+    cachedTokens: 100,
+    compactedCount: 1,
+  })
+
+  store.clear()
+  assert.equal(store.getSnapshot().context, undefined)
+})
+
+test('manual compact calls /v1/responses/compact and updates context usage immediately', async () => {
+  const compactOutput = [{ type: 'compaction', encrypted_content: 'manual-compact' }]
+  const { sent, send } = fakeProxy([
+    textReply('First.'),
+    Response.json({
+      object: 'response.compaction',
+      output: compactOutput,
+      usage: { input_tokens: 120, output_tokens: 40, total_tokens: 160 },
+    }),
+    textReply('After compact.'),
+  ])
+  const loop = createToolLoop({
+    conversation: createOpenAIResponsesConversation({ url: 'http://proxy/v1/responses', fetch: send }),
+    getHost: () => fakeHost(),
+    buildRequest: () => ({ instructions: 'abcd', tools: [] }),
+  })
+  const store = createChatStore()
+  store.setResponder(loop.respond, loop.reset, loop.compact)
+  assert.equal(await store.compact(), false, 'cannot compact before any messages')
+
+  await store.send('hello')
+  assert.equal(await store.compact(), true)
+  assert.equal(sent[1].url, 'http://proxy/v1/responses/compact')
+  assert.deepEqual(store.getSnapshot().context, {
+    usedTokens: 42,
+    limitTokens: 64_000,
+    cachedTokens: 0,
+    compactedCount: 1,
+  })
+  assert.equal(store.getSnapshot().compacting, undefined)
+
+  await store.send('next')
+  assert.deepEqual(sent[2].body.input, [...compactOutput, { role: 'user', content: 'next' }])
+})
+
+test('chat persistence saves messages, context, and model history across reloads, and clears on Clear', async () => {
+  let saved: PersistedChat | undefined
+  const storage: ChatStorage = {
+    load: async () => (saved ? structuredClone(saved) : undefined),
+    save: async data => {
+      saved = structuredClone(data)
+    },
+    clear: async () => {
+      saved = undefined
+    },
+  }
+
+  const firstProxy = fakeProxy([textReply('Remembered.')])
+  const firstLoop = createToolLoop({
+    conversation: createOpenAIResponsesConversation({ url: 'http://proxy/v1/responses', fetch: firstProxy.send }),
+    getHost: () => fakeHost(),
+  })
+  const firstStore = createChatStore()
+  firstStore.setResponder(firstLoop.respond, firstLoop.reset, firstLoop.compact)
+  const p1 = attachChatPersistence(firstStore, firstLoop, storage)
+  await p1.ready
+  await firstStore.send('remember pine')
+  await p1.flush()
+  p1.dispose()
+  assert.equal(saved?.messages.length, 2)
+
+  // Simulate a page reload with a fresh store, loop, and conversation.
+  const secondProxy = fakeProxy([textReply('Still remember pine!')])
+  const secondLoop = createToolLoop({
+    conversation: createOpenAIResponsesConversation({ url: 'http://proxy/v1/responses', fetch: secondProxy.send }),
+    getHost: () => fakeHost(),
+  })
+  const secondStore = createChatStore()
+  secondStore.setResponder(secondLoop.respond, secondLoop.reset, secondLoop.compact)
+  const p2 = attachChatPersistence(secondStore, secondLoop, storage)
+  await p2.ready
+
+  assert.equal(secondStore.getSnapshot().messages.length, 2)
+  assert.equal(secondStore.getSnapshot().context?.usedTokens, 120)
+
+  await secondStore.send('what did I say?')
+  await p2.flush()
+  assert.equal(secondStore.getSnapshot().messages.length, 4)
+  assert.deepEqual(
+    secondStore.getSnapshot().messages.map(m => m.id),
+    ['m1', 'm2', 'm3', 'm4'],
+  )
+  assert.equal(
+    (secondProxy.sent[0].body.input as unknown[]).length,
+    3,
+    'restored prior user+assistant items + new turn',
+  )
+
+  secondStore.clear()
+  await p2.flush()
+  p2.dispose()
+  assert.equal(saved, undefined)
+})
+
+test('restoring a conversation saved mid-tool-call drops unanswered function calls cleanly', async () => {
+  const { sent, send } = fakeProxy([textReply('Recovered.')])
+  const conversation = createOpenAIResponsesConversation({ url: 'http://proxy/v1/responses', fetch: send })
+  conversation.restore?.({
+    lastInputTokens: 500,
+    items: [
+      { role: 'user', content: 'first' },
+      { type: 'reasoning', id: 'rs_1', encrypted_content: 'x' },
+      { type: 'function_call', call_id: 'orphan', name: 'read_shader_files', arguments: '{}' },
+    ],
+  })
+  conversation.addUserMessage('try again')
+  for await (const _ of conversation.stream({ instructions: '', tools: [] }, new AbortController().signal)) void _
+  assert.deepEqual(sent[0].body.input, [
+    { role: 'user', content: 'first' },
+    { role: 'user', content: 'try again' },
+  ])
+})
+
+test('auto-compaction fails fast on server errors instead of silently continuing', async () => {
+  const { sent, send } = fakeProxy([
+    textReply('First reply.'),
+    Response.json({ error: { code: 'upstream_failed', message: 'Compact exploded.' } }, { status: 500 }),
+  ])
+  const conversation = createOpenAIResponsesConversation({
+    url: 'http://proxy/v1/responses',
+    fetch: send,
+    compactInputTokens: 100,
+  })
+  const signal = new AbortController().signal
+  conversation.addUserMessage('first')
+  for await (const _ of conversation.stream({ instructions: 'Be brief.', tools: [] }, signal)) void _
+  conversation.addUserMessage('second')
+  await assert.rejects(
+    async () => {
+      for await (const _ of conversation.stream({ instructions: 'Be brief.', tools: [] }, signal)) void _
+    },
+    (error: unknown) => error instanceof ModelError && error.code === 'upstream_failed',
+  )
+  assert.equal(sent.length, 2, 'must not proceed to /v1/responses after compaction fails')
+})
+
+test('chat persistence propagates storage load and save failures instead of swallowing them', async () => {
+  const failingLoad: ChatStorage = {
+    load: async () => {
+      throw new Error('idb read failed')
+    },
+    save: async () => {},
+    clear: async () => {},
+  }
+  const loadLoop = createToolLoop({
+    conversation: createOpenAIResponsesConversation({ url: 'http://proxy/v1/responses', fetch: fakeProxy([]).send }),
+    getHost: () => fakeHost(),
+  })
+  const pLoad = attachChatPersistence(createChatStore(), loadLoop, failingLoad)
+  await assert.rejects(pLoad.ready, /idb read failed/)
+  pLoad.dispose()
+
+  let failNextSave = true
+  let savedCount = 0
+  const flakySave: ChatStorage = {
+    load: async () => undefined,
+    save: async () => {
+      if (failNextSave) {
+        failNextSave = false
+        throw new Error('quota exceeded')
+      }
+      savedCount++
+    },
+    clear: async () => {},
+  }
+  const store = createChatStore(async ({ appendText }) => appendText('ok'))
+  store.hydrate({ messages: [{ id: 'm1', role: 'user', text: 'hi' }] })
+  const saveLoop = createToolLoop({
+    conversation: createOpenAIResponsesConversation({ url: 'http://proxy/v1/responses', fetch: fakeProxy([]).send }),
+    getHost: () => fakeHost(),
+  })
+  const pSave = attachChatPersistence(store, saveLoop, flakySave)
+  await pSave.ready
+  await assert.rejects(pSave.flush(), /quota exceeded/)
+  await pSave.flush()
+  assert.equal(savedCount, 1, 'subsequent writes still succeed after a failed flush')
+  pSave.dispose()
 })

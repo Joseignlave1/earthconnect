@@ -117,27 +117,45 @@ export class SurfaceView {
     return this.state.options.relief * 0.7
   }
 
-  focusScore(longitude: number, latitude: number, score: number) {
+  private aimCamera(body: 'earth' | 'moon' | 'mars', longitudeRad: number, latitudeRad: number, zoom: number) {
     this.state.cameraHistory = undefined
     this.state.lockedLoupe = null
-    if (this.state.options.morph < 1) {
-      const [px, py] = equalEarthProject(longitude, latitude)
+    this.state.grab = null
+    if (body === 'earth' && this.state.options.morph < 1) {
+      const [px, py] = equalEarthProject(longitudeRad, latitudeRad)
       this.state.rotation = [0, 0, 0, 1]
       this.state.center = [px, py, 0]
     } else {
-      this.state.rotation = viewRotation(longitude, latitude)
+      this.state.rotation = viewRotation(longitudeRad, latitudeRad)
       this.state.center = [0, 0, 0]
     }
-    this.state.grab = null
-    this.state.zoom = 12
-    const elevation = this.state.terrain ? this.state.picking.terrainHeight(longitude, latitude) : 0
-    this.state.selected = {
-      longitude: (longitude * 180) / Math.PI,
-      latitude: (latitude * 180) / Math.PI,
+    this.state.zoom = zoom
+  }
+
+  private selectEarthPoint(longitudeRad: number, latitudeRad: number) {
+    const elevation = this.state.terrain ? this.state.picking.terrainHeight(longitudeRad, latitudeRad) : 0
+    const selected = {
+      longitude: (longitudeRad * 180) / Math.PI,
+      latitude: (latitudeRad * 180) / Math.PI,
       elevation,
-      position: surfacePoint(longitude, latitude, ease(this.state.options.morph), elevation, this.meshRelief),
+      position: surfacePoint(longitudeRad, latitudeRad, ease(this.state.options.morph), elevation, this.meshRelief),
     }
-    this.state.onPick(this.state.selected, score)
+    this.state.selected = selected
+    return selected
+  }
+
+  focusScore(longitude: number, latitude: number, score: number) {
+    this.aimCamera('earth', longitude, latitude, 12)
+    this.state.onPick(this.selectEarthPoint(longitude, latitude), score)
+    this.state.frameLoop.invalidate()
+  }
+
+  focusLocation(body: 'earth' | 'moon' | 'mars', latitude: number, longitude: number) {
+    if (this.state.solarFocus !== body) this.focusSolarBody(body)
+    const lon = (longitude * Math.PI) / 180
+    const lat = (latitude * Math.PI) / 180
+    this.aimCamera(body, lon, lat, body === 'earth' ? 6 : 4)
+    if (body === 'earth') this.state.scores.reportPickedScore(this.selectEarthPoint(lon, lat))
     this.state.frameLoop.invalidate()
   }
 

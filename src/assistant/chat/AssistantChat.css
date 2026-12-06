@@ -93,24 +93,56 @@
   margin-bottom: 0;
 }
 
+.assistant-tool-item {
+  margin: 4px 0;
+}
+
 .assistant-tool {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 4px 0;
-  padding: 3px 8px;
+  width: 100%;
+  padding: 4px 8px;
   border: 1px solid var(--assistant-border);
   border-radius: 4px;
   background: var(--assistant-surface);
   color: var(--assistant-muted);
+  font: inherit;
   font-size: 12px;
+  text-align: left;
+}
+
+.assistant-tool-toggle {
+  cursor: pointer;
+}
+
+.assistant-tool-toggle:hover {
+  border-color: var(--vscode-contrastBorder, #3a3a3a);
+  background: var(--vscode-list-hoverBackground, #1b1b1b);
+}
+
+.assistant-tool-toggle:focus-visible {
+  outline: 1px solid var(--assistant-focus);
+  outline-offset: -1px;
+}
+
+.assistant-tool-item[data-expanded] .assistant-tool {
+  border-color: var(--assistant-focus);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.assistant-tool-kind {
+  flex: none;
 }
 
 .assistant-tool code {
+  flex: none;
   color: var(--assistant-fg);
   font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
 }
 
+.assistant-tool-summary,
 .assistant-tool-detail {
   min-width: 0;
   overflow: hidden;
@@ -118,9 +150,78 @@
   white-space: nowrap;
 }
 
-.assistant-tool-status {
+.assistant-tool-summary {
+  opacity: 0.85;
+  font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
+  font-size: 11.5px;
+}
+
+.assistant-tool-detail {
+  flex: none;
+  color: var(--assistant-fg);
+}
+
+.assistant-tool-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   flex: none;
   margin-left: auto;
+}
+
+.assistant-tool-status,
+.assistant-tool-chevron {
+  flex: none;
+}
+
+.assistant-tool-chevron {
+  opacity: 0.7;
+}
+
+.assistant-tool-inspector {
+  display: grid;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--assistant-border);
+  border-top: 0;
+  border-bottom-left-radius: 4px;
+  border-bottom-right-radius: 4px;
+  background: var(--vscode-editor-background, #0d0d0d);
+}
+
+.assistant-tool-section {
+  min-width: 0;
+}
+
+.assistant-tool-label {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--assistant-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.assistant-tool-inspector pre {
+  margin: 0;
+  padding: 6px 8px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--assistant-border);
+  border-radius: 3px;
+  background: var(--assistant-surface);
+  color: var(--assistant-fg);
+  font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.assistant-tool-inspector[data-status="error"] .assistant-tool-section:last-child pre {
+  border-color: var(--vscode-inputValidation-errorBorder, rgba(244, 135, 113, 0.45));
 }
 
 .assistant-tool[data-status="ok"] .assistant-tool-status {
@@ -424,4 +525,219 @@
   margin: 10px 0;
   border: 0;
   border-top: 1px solid var(--assistant-border);
+}
+
+.assistant-table-wrap {
+  margin: 0 0 8px;
+  overflow-x: auto;
+}
+
+.assistant-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.assistant-markdown th,
+.assistant-markdown td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--assistant-border);
+  text-align: left;
+  overflow-wrap: normal;
+}
+
+.assistant-markdown th {
+  color: var(--assistant-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.assistant-location-link,
+.assistant-file-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--assistant-focus) 38%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--assistant-focus) 12%, transparent);
+  color: var(--vscode-textLink-foreground, var(--assistant-focus));
+  font: inherit;
+  line-height: 1.35;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+
+.assistant-file-link {
+  font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
+  font-size: 0.92em;
+}
+
+.assistant-location-link:hover,
+.assistant-file-link:hover {
+  background: color-mix(in srgb, var(--assistant-focus) 22%, transparent);
+  border-color: var(--assistant-focus);
+}
+
+.assistant-location-link:focus-visible,
+.assistant-file-link:focus-visible {
+  outline: 1px solid var(--assistant-focus);
+  outline-offset: 1px;
+}
+
+.assistant-location-link svg,
+.assistant-file-link svg {
+  flex: none;
+}
+
+.assistant-context {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.assistant-context-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--assistant-muted);
+  font: inherit;
+  cursor: pointer;
+  user-select: none;
+}
+
+.assistant-context-trigger:hover,
+.assistant-context-trigger:focus-visible,
+.assistant-context[data-open] .assistant-context-trigger {
+  background: var(--vscode-toolbar-hoverBackground, #272727);
+  color: var(--assistant-fg);
+}
+
+.assistant-context-trigger:focus-visible {
+  outline: 1px solid var(--assistant-focus);
+  outline-offset: 1px;
+}
+
+.assistant-context-ring {
+  flex: none;
+  display: block;
+}
+
+.assistant-context[data-compacting] .assistant-context-ring,
+.assistant-compact-spin {
+  animation: assistant-spin 0.9s linear infinite;
+}
+
+.assistant-context-track,
+.assistant-context-arc {
+  fill: none;
+  stroke-width: 2.2;
+}
+
+.assistant-context-track {
+  stroke: color-mix(in srgb, var(--assistant-muted) 28%, transparent);
+}
+
+.assistant-context-arc {
+  stroke: var(--assistant-focus);
+  transition:
+    stroke-dashoffset 180ms ease-out,
+    stroke 180ms ease-out;
+}
+
+.assistant-context[data-tone="warn"] .assistant-context-arc {
+  stroke: var(--vscode-editorWarning-foreground, #d29922);
+}
+
+.assistant-context[data-tone="high"] .assistant-context-arc {
+  stroke: var(--vscode-errorForeground, #f85149);
+}
+
+.assistant-context-pct {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.assistant-context-tooltip {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 20;
+  display: none;
+  min-width: 204px;
+  padding: 8px 10px;
+  border: 1px solid var(--assistant-border);
+  border-radius: 6px;
+  background: var(--vscode-editorHoverWidget-background, var(--assistant-surface));
+  color: var(--assistant-fg);
+  font-size: 11.5px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+/* Invisible hover bridge so moving from the ring up to the Compact button keeps the popover open. */
+.assistant-context-tooltip::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 10px;
+}
+
+.assistant-context:hover .assistant-context-tooltip,
+.assistant-context:focus-within .assistant-context-tooltip,
+.assistant-context[data-open] .assistant-context-tooltip {
+  display: grid;
+  gap: 5px;
+}
+
+.assistant-context-tooltip-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.assistant-context-tooltip-row > span:first-child {
+  color: var(--assistant-muted);
+}
+
+.assistant-context-tooltip-note {
+  margin: 2px 0 0;
+  padding-top: 5px;
+  border-top: 1px solid var(--assistant-border);
+  color: var(--assistant-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.assistant-context-tooltip-error {
+  margin: 0;
+  color: var(--vscode-errorForeground, #f85149);
+  font-size: 11px;
+}
+
+.assistant-compact-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  margin-top: 2px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.assistant-compact-button:disabled {
+  opacity: 0.55;
+  cursor: default;
 }

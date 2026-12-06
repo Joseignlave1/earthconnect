@@ -570,6 +570,14 @@ export function SkyScene(props: SkySceneProps) {
     engine.focus(next)
   }
 
+  function focusLocation(next: World, latitude: number, longitude: number) {
+    setPointActions(null)
+    if (next !== 'earth' && projection === 'plane') project('globe')
+    setBody(next)
+    engine.focusLocation(next, latitude, longitude)
+    if (next !== 'earth') stagePoint(next, latitude, longitude)
+  }
+
   function stagePoint(source: BodyId, latitude: number, longitude: number) {
     setPoints(previous => ({ ...previous, [source]: { latitude, longitude } }))
     engine.place({ body: source, latitude, longitude })
@@ -580,7 +588,7 @@ export function SkyScene(props: SkySceneProps) {
     if (body === source) stagePoint(source, latitude, longitude)
   }
 
-  usePreviewControl({ engine, body, focus, project, stagePoint }, onControl)
+  usePreviewControl({ engine, body, focus, focusLocation, project, stagePoint }, onControl)
 
   function openSurfaceActions(event: ReactMouseEvent<HTMLCanvasElement>) {
     const point = engine.pickSourceAt(event.clientX, event.clientY)

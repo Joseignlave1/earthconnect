@@ -15,7 +15,7 @@ import {
 } from '@codingame/monaco-vscode-api/vscode/vs/platform/keybinding/common/keybindingsRegistry'
 import { assistantChatScheme } from './assistantChatEditor'
 import { registerFixWithAssistant } from './assistantQuickFix'
-import type { ShaderFile, ShaderFileKind } from './shaderProject'
+import { isBuiltInShaderFile, type ShaderFile, type ShaderFileKind } from './shaderProject'
 import { getPreviewFileId, shaderPreviewScheme } from './shaderPreviewEditor'
 import { getFileId } from './shaderWorkbench'
 import { wgslLanguageId } from './wgslTheme'
@@ -25,6 +25,7 @@ type ProjectActions = {
   getActiveFileId: () => string
   onNewFile: (kind: ShaderFileKind) => void
   onRenameFile: (id: string, name: string) => void
+  onDeleteFile: (id: string) => boolean
   onReopenFile: (id: string) => void
   onToggleVim: () => void
   onShowPreview: (id: string) => Promise<void>
@@ -38,6 +39,7 @@ const editorIsAssistant = ContextKeyExpr.equals('resourceScheme', assistantChatS
 const editorIsProject = ContextKeyExpr.or(editorIsWgsl, editorIsPreview, editorIsAssistant)
 const vimKey = 'earthWgsl.vimEnabled'
 const closedFilesKey = 'earthWgsl.hasClosedFiles'
+const deletableFilesKey = 'earthWgsl.hasDeletableFiles'
 
 function wgslFileName(value: string) {
   const name = value.trim()
@@ -75,10 +77,43 @@ function registerOpenAssistant(store: DisposableStore, open: () => Promise<void>
   )
 }
 
+function createDeleteFileHandler(project: ProjectActions, quickInput: IQuickInputService): ICommandHandler {
+  return async (accessor, resource, commandContext) => {
+    const actionResource = resourceForAction(accessor.get(IEditorGroupsService), resource, commandContext)
+    const directId = getFileId(actionResource) ?? getPreviewFileId(actionResource)
+    const deletable = project.getFiles().filter(file => !isBuiltInShaderFile(file.id))
+    if (!deletable.length) return
+    let target = directId ? deletable.find(file => file.id === directId) : undefined
+    if (!target) {
+      const picked = await quickInput.pick(
+        deletable.map(file => ({
+          label: file.name,
+          description: file.closed ? 'closed' : undefined,
+          id: file.id,
+        })),
+        { title: 'Delete WGSL File', placeHolder: 'Select a custom WGSL file to permanently delete' },
+      )
+      if (!picked) return
+      target = deletable.find(file => file.id === picked.id)
+    }
+    if (!target) return
+    const choice = await quickInput.pick(
+      [
+        { label: `Delete ${target.name}`, detail: 'This permanently removes the file and cannot be undone.', ok: true },
+        { label: 'Cancel', ok: false },
+      ],
+      { title: `Delete ${target.name}?`, placeHolder: 'Confirm permanent deletion' },
+    )
+    if (choice?.ok) project.onDeleteFile(target.id)
+  }
+}
+
 export async function registerShaderProjectActions(project: ProjectActions) {
   const [context, quickInput] = await Promise.all([getService(IContextKeyService), getService(IQuickInputService)])
   const vim = context.createKey<boolean>(vimKey, false)
   const closedFiles = context.createKey<boolean>(closedFilesKey, false)
+  const deletableFiles = context.createKey<boolean>(deletableFilesKey, false)
+  const canDeleteFile = ContextKeyExpr.and(editorIsProject, ContextKeyExpr.has(deletableFilesKey))
   const store = new DisposableStore()
 
   function register(
@@ -132,6 +167,13 @@ export async function registerShaderProjectActions(project: ProjectActions) {
     },
     ContextKeyExpr.and(editorIsProject, ContextKeyExpr.has(closedFilesKey)),
   )
+  const deleteFile = register(
+    'deleteFile',
+    'Delete WGSL File…',
+    4.5,
+    createDeleteFileHandler(project, quickInput),
+    canDeleteFile,
+  )
   register('toggleVim', 'Vim Keybindings', 5, () => project.onToggleVim(), editorIsWgsl, ContextKeyExpr.has(vimKey))
   const showPreview = register('showPreview', 'Open Preview to the Side', 6, (accessor, resource, commandContext) => {
     const id = getFileId(resourceForAction(accessor.get(IEditorGroupsService), resource, commandContext))
@@ -150,6 +192,7 @@ export async function registerShaderProjectActions(project: ProjectActions) {
   for (const menu of [MenuId.EditorTitleContext, MenuId.CommandPalette]) {
     store.add(MenuRegistry.appendMenuItem(menu, { command: showPreview, when: editorIsWgsl, group: '2_wgsl' }))
     store.add(MenuRegistry.appendMenuItem(menu, { command: revealSource, when: editorIsPreview, group: '2_wgsl' }))
+    store.add(MenuRegistry.appendMenuItem(menu, { command: deleteFile, when: canDeleteFile, group: '2_wgsl' }))
   }
   registerOpenAssistant(store, project.onOpenAssistant)
   registerFixWithAssistant(store, project.onOpenAssistant)
@@ -163,14 +206,16 @@ export async function registerShaderProjectActions(project: ProjectActions) {
   )
 
   return {
-    update(vimEnabled: boolean, hasClosedFiles: boolean) {
+    update(vimEnabled: boolean, hasClosedFiles: boolean, hasDeletableFiles: boolean) {
       vim.set(vimEnabled)
       closedFiles.set(hasClosedFiles)
+      deletableFiles.set(hasDeletableFiles)
     },
     dispose() {
       store.dispose()
       vim.reset()
       closedFiles.reset()
+      deletableFiles.reset()
     },
   }
 }

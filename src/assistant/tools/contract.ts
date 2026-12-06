@@ -142,6 +142,7 @@ export type ToolInputMap = {
   read_shader_files: { fileIds?: string[] }
   edit_shader: { fileId: string; baseVersion: string; edits: TextEdit[] }
   create_shader: { name: string; kind?: FileKind; source?: string }
+  delete_shader: { fileId: string }
   run_shader: { fileId: string }
   get_score_summary: { fileId: string }
   rank_regions: { fileId: string; limit?: number }
@@ -158,6 +159,7 @@ export type ToolOutputMap = {
   read_shader_files: Truncation & ({ files: FileInfo[] } | { files: FileSource[] })
   edit_shader: { fileId: string; version: string; lineCount: number; changedLines: ChangedLines }
   create_shader: { fileId: string; name: string; version: string }
+  delete_shader: { fileId: string; name: string }
   run_shader: RunOutcome
   get_score_summary: ScoreSummary
   rank_regions: Truncation & { fileId: string; sites: (ScoredSite & { rank: number })[] }
@@ -182,6 +184,7 @@ export interface AssistantToolHost {
   readFile(fileId: string): { id: string; name: string; source: string } | undefined
   writeFile(fileId: string, source: string): void
   createFile(name: string, kind: FileKind, source: string): { id: string }
+  deleteFile?(fileId: string): boolean
   openFile(fileId: string): void
   runShader(fileId: string, signal: AbortSignal): Promise<RunOutcome>
   cancelRun(fileId: string): boolean
@@ -198,6 +201,7 @@ export interface AssistantToolHost {
   regionStats?(fileId: string, bounds: RegionBounds, fields: string[]): Promise<RegionStats>
   samplePoint(body: PlanetaryBody, latitude: number, longitude: number, signal: AbortSignal): Promise<SampledPoint>
   focus(body: FocusBody, fileId?: string): void
+  focusLocation?(body: FocusBody, latitude: number, longitude: number, fileId?: string): void
   /** Returns the body shown after the change; plane always focuses Earth. */
   setProjection(projection: Projection, fileId?: string): FocusBody
   placeReferencePoint(body: PlanetaryBody, latitude: number, longitude: number, fileId?: string): void
@@ -282,6 +286,15 @@ export const ASSISTANT_TOOLS: readonly ToolDefinition[] = [
       },
       ['name'],
     ),
+    effect: 'project',
+    availability: 'v1',
+  },
+  {
+    name: 'delete_shader',
+    title: 'Delete shader',
+    description:
+      'Permanently delete a custom .wgsl shader or helper file from the project. Built-in files (score.wgsl and bundled examples) cannot be deleted. Deleting a user-owned file waits for user approval.',
+    inputSchema: object({ fileId }, ['fileId']),
     effect: 'project',
     availability: 'v1',
   },

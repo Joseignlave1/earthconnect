@@ -139,6 +139,23 @@ gets its own preview; a helper is included with `score.wgsl`. The host supplies 
 `DEFAULT_SCORE_SHADER` for a shader, empty text for a helper. Preserve an explicit empty source.
 This conditional default cannot be represented by the chosen JSON Schema subset.
 
+### delete_shader
+
+```json
+{
+  "name": "delete_shader",
+  "input": { "fileId": "assistant-jezero" },
+  "result": {
+    "ok": true,
+    "data": { "fileId": "assistant-jezero", "name": "jezero.wgsl" }
+  }
+}
+```
+
+Permanently removes a custom `.wgsl` shader or helper file from the project and cancels any
+active run on its preview. Built-in files (`score.wgsl` and bundled examples) cannot be deleted
+and return `INVALID_ARGUMENTS`. Deleting a user-owned file waits for user approval.
+
 ### run_shader
 
 ```json

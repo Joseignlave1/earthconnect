@@ -1,4 +1,5 @@
 import { getAssistantToolHost } from '../toolHostStore.ts'
+import { attachChatPersistence } from './chatPersistence.ts'
 import { assistantChat, type ChatStore } from './chatStore.ts'
 import { createOpenAIResponsesConversation } from './providers/openaiResponses.ts'
 import { createToolLoop } from './toolLoop.ts'
@@ -20,5 +21,6 @@ export function connectAssistantChat(
     getHost: getAssistantToolHost,
     onUsage: import.meta.env.DEV ? usage => console.debug('[assistant] tokens', usage) : undefined,
   })
-  store.setResponder(loop.respond, loop.reset)
+  store.setResponder(loop.respond, loop.reset, loop.compact)
+  attachChatPersistence(store, loop)
 }

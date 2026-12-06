@@ -18,7 +18,9 @@ const wgsl = registerHooks({
 const {
   assembleShaderProject,
   findShaderLocation,
+  isBuiltInShaderFile,
   readShaderProject,
+  removeProjectFile,
   resolveShaderFiles,
   saveShaderProject,
   selectShaderModule,
@@ -101,7 +103,10 @@ test('default examples run separately from each other and the shared score files
   const helper = { id: 'helper', name: 'helper.wgsl', source: 'fn helper() {}', closed: true }
   const files = resolveShaderFiles({ ...project, files: [...project.files, helper] }, '// basin')
   assert.equal(project.activeFileId, helloWorldExample.id)
-  assert.equal(project.files.find(file => file.id === helloWorldExample.id)?.closed, undefined)
+  assert.equal(
+    project.files.every(file => file.closed),
+    true,
+  )
   assert.equal(comparisonExamples.length, 3)
   for (const example of [...comparisonExamples, helloWorldExample]) {
     assert.equal(project.files.find(file => file.id === example.id)?.source, null)
@@ -260,4 +265,31 @@ test('a fallback localStorage save wins over an older IndexedDB snapshot on relo
   assert.equal(reloaded.files.find(file => file.id === 'score')?.source, '// newer fallback edit')
   assert.equal(storage.saved?.files.find(file => file.id === 'score')?.source, '// newer fallback edit')
   assert.equal(legacy.value, null)
+})
+
+test('removeProjectFile deletes custom files, updates activeFileId, and protects built-in files', () => {
+  assert.equal(isBuiltInShaderFile('score'), true)
+  assert.equal(isBuiltInShaderFile(helloWorldExample.id), true)
+  assert.equal(isBuiltInShaderFile('custom-1'), false)
+
+  const project: ShaderProject = {
+    activeFileId: 'custom-1',
+    files: [
+      { id: 'score', name: 'score.wgsl', source: null },
+      { id: helloWorldExample.id, name: helloWorldExample.name, source: null, closed: true },
+      { id: 'custom-1', name: 'custom-1.wgsl', kind: 'shader', source: '// 1' },
+      { id: 'custom-2', name: 'custom-2.wgsl', kind: 'helper', source: '// 2' },
+    ],
+  }
+  assert.equal(removeProjectFile(project, 'score'), undefined)
+  assert.equal(removeProjectFile(project, helloWorldExample.id), undefined)
+  assert.equal(removeProjectFile(project, 'missing'), undefined)
+
+  const afterFirst = removeProjectFile(project, 'custom-1')
+  assert.ok(afterFirst)
+  assert.deepEqual(
+    afterFirst.files.map(file => file.id),
+    ['score', helloWorldExample.id, 'custom-2'],
+  )
+  assert.equal(afterFirst.activeFileId, 'custom-2')
 })

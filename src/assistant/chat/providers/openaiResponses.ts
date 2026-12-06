@@ -1,4 +1,5 @@
 import {
+  DEFAULT_CONTEXT_LIMIT_TOKENS,
   type ModelConversation,
   ModelError,
   type ModelEvent,
@@ -31,13 +32,24 @@ type StreamEvent = {
 }
 type StreamState = { output: Item[]; completed: boolean; usage?: ModelUsage }
 
-/** Earlier turns keep their tool calls, but long results are replaced to keep the history small. */
+/**
+ * Only compact once the conversation crosses a token or serialized-size threshold: rewriting earlier items on every
+ * turn invalidates OpenAI's prompt prefix cache.
+ */
+export const DEFAULT_COMPACT_INPUT_TOKENS = DEFAULT_CONTEXT_LIMIT_TOKENS
+const DEFAULT_COMPACT_HISTORY_CHARS = 256 * 1024
 const COMPACT_OUTPUT_CHARS = 600
 const OMITTED_OUTPUT = JSON.stringify({
   omitted: 'Earlier tool result removed to save context. Call the tool again if you need it.',
 })
 
-export type OpenAIResponsesOptions = { url: string; fetch?: typeof fetch }
+export type OpenAIResponsesOptions = {
+  url: string
+  compactUrl?: string
+  fetch?: typeof fetch
+  compactInputTokens?: number
+  compactHistoryChars?: number
+}
 
 function requestBody(request: ModelRequest, input: readonly Item[]) {
   return {
@@ -53,8 +65,8 @@ function requestBody(request: ModelRequest, input: readonly Item[]) {
     })),
     stream: true,
     include: ['reasoning.encrypted_content'],
-    // One tool at a time: runs on the same preview would otherwise answer BUSY.
-    parallel_tool_calls: false,
+    // The tool loop executes calls sequentially, so batching read/view calls avoids extra roundtrips safely.
+    parallel_tool_calls: true,
   }
 }
 
@@ -71,7 +83,7 @@ async function failureFrom(response: Response) {
   return new ModelError(code, message)
 }
 
-async function post(send: typeof fetch, url: string, body: unknown, signal: AbortSignal) {
+async function postJson(send: typeof fetch, url: string, body: unknown, signal: AbortSignal): Promise<Response> {
   let response: Response
   try {
     response = await send(url, {
@@ -87,6 +99,11 @@ async function post(send: typeof fetch, url: string, body: unknown, signal: Abor
     throw new ModelError('unreachable', `Couldn't reach the assistant service at ${url}. ${String(error)}`)
   }
   if (!response.ok) throw await failureFrom(response)
+  return response
+}
+
+async function postStream(send: typeof fetch, url: string, body: unknown, signal: AbortSignal) {
+  const response = await postJson(send, url, body, signal)
   if (!response.body) throw new ModelError('empty', 'The assistant service sent an empty reply.')
   return response.body
 }
@@ -147,21 +164,96 @@ function toolCallsIn(output: readonly Item[]): ModelToolCall[] {
     .map(item => ({ callId: String(item.call_id), name: String(item.name), arguments: String(item.arguments ?? '') }))
 }
 
+function omitLongToolOutputs(items: readonly Item[]): { items: Item[]; changed: boolean } {
+  let changed = false
+  const next = items.map(item => {
+    if (
+      item.type === 'function_call_output' &&
+      typeof item.output === 'string' &&
+      item.output.length > COMPACT_OUTPUT_CHARS
+    ) {
+      changed = true
+      return { ...item, output: OMITTED_OUTPUT }
+    }
+    return item
+  })
+  return { items: next, changed }
+}
+
+async function compactViaEndpoint(
+  send: typeof fetch,
+  compactUrl: string,
+  input: readonly Item[],
+  instructions: string,
+  signal: AbortSignal,
+): Promise<{ output: Item[]; outputTokens?: number }> {
+  const response = await postJson(send, compactUrl, { input, instructions }, signal)
+  const data = (await response.json()) as { output?: unknown; usage?: RawUsage }
+  if (!Array.isArray(data.output) || data.output.length === 0) {
+    throw new ModelError('empty', 'The compaction endpoint returned no items.')
+  }
+  return { output: data.output as Item[], outputTokens: data.usage?.output_tokens }
+}
+
+function isMissingEndpoint(error: unknown): boolean {
+  return error instanceof ModelError && (error.code === 'not_found' || error.code === 'http_404')
+}
+
+async function compactHistory(
+  send: typeof fetch,
+  compactUrl: string,
+  items: readonly Item[],
+  instructions: string,
+  signal: AbortSignal,
+): Promise<{ items: Item[]; compacted: boolean }> {
+  // Keep a newly appended user message verbatim after the compaction item so the model answers it directly.
+  const tail = items.at(-1)
+  const keepTail = tail !== undefined && tail.role === 'user' && tail.type === undefined && items.length > 1
+  const toCompact = keepTail ? items.slice(0, -1) : items
+  try {
+    const { output } = await compactViaEndpoint(send, compactUrl, toCompact, instructions, signal)
+    return { items: keepTail ? [...output, tail] : output, compacted: true }
+  } catch (error) {
+    if (!isMissingEndpoint(error)) throw error
+  }
+  // Older proxies that do not expose /v1/responses/compact return 404: prune oversized tool outputs instead.
+  const pruned = omitLongToolOutputs(items)
+  return { items: pruned.items, compacted: pruned.changed }
+}
+
+function sanitizeRestoredItems(raw: readonly unknown[]): Item[] {
+  const valid = raw.filter(
+    (entry): entry is Item => typeof entry === 'object' && entry !== null && !Array.isArray(entry),
+  )
+  const answered = new Set(
+    valid
+      .filter(item => item.type === 'function_call_output' && typeof item.call_id === 'string')
+      .map(item => item.call_id as string),
+  )
+  // Drop any trailing incomplete tool round so the Responses API never sees an unanswered function_call.
+  const orphanIndex = valid.findIndex(
+    item => item.type === 'function_call' && (typeof item.call_id !== 'string' || !answered.has(item.call_id)),
+  )
+  if (orphanIndex < 0) return valid
+  let cut = orphanIndex
+  while (cut > 0 && valid[cut - 1].type === 'reasoning') cut--
+  return valid.slice(0, cut)
+}
+
 export function createOpenAIResponsesConversation({
   url,
+  compactUrl = `${url.replace(/\/+$/, '')}/compact`,
   fetch: send = (input, init) => fetch(input, init),
+  compactInputTokens = DEFAULT_COMPACT_INPUT_TOKENS,
+  compactHistoryChars = DEFAULT_COMPACT_HISTORY_CHARS,
 }: OpenAIResponsesOptions): ModelConversation {
   let items: Item[] = []
+  let lastInputTokens = 0
 
   return {
+    contextLimitTokens: compactInputTokens,
+
     addUserMessage(text) {
-      items = items.map(item =>
-        item.type === 'function_call_output' &&
-        typeof item.output === 'string' &&
-        item.output.length > COMPACT_OUTPUT_CHARS
-          ? { ...item, output: OMITTED_OUTPUT }
-          : item,
-      )
       items.push({ role: 'user', content: text })
     },
 
@@ -169,12 +261,44 @@ export function createOpenAIResponsesConversation({
       items.push({ type: 'function_call_output', call_id: callId, output })
     },
 
+    async compact(request, signal) {
+      if (!items.length) return { compacted: false }
+      const { output, outputTokens } = await compactViaEndpoint(send, compactUrl, items, request.instructions, signal)
+      if (signal.aborted) throw signal.reason
+      items = output
+      lastInputTokens = 0
+      return { compacted: true, outputTokens }
+    },
+
+    snapshot() {
+      return { items: structuredClone(items), lastInputTokens }
+    },
+
+    restore(saved) {
+      if (!saved || typeof saved !== 'object') return
+      const { items: rawItems, lastInputTokens: rawTokens } = saved as { items?: unknown; lastInputTokens?: unknown }
+      if (!Array.isArray(rawItems)) return
+      items = sanitizeRestoredItems(rawItems)
+      lastInputTokens = typeof rawTokens === 'number' && Number.isFinite(rawTokens) && rawTokens >= 0 ? rawTokens : 0
+    },
+
     reset() {
       items = []
+      lastInputTokens = 0
     },
 
     async *stream(request, signal) {
-      const body = await post(send, url, requestBody(request, items), signal)
+      const needsCompact =
+        items.length > 1 &&
+        (lastInputTokens >= compactInputTokens || JSON.stringify(items).length > compactHistoryChars)
+      let compacted = false
+      if (needsCompact) {
+        const result = await compactHistory(send, compactUrl, items, request.instructions, signal)
+        items = result.items
+        compacted = result.compacted
+        if (compacted) lastInputTokens = 0
+      }
+      const body = await postStream(send, url, requestBody(request, items), signal)
       const state: StreamState = { output: [], completed: false }
       for await (const { data } of readServerSentEvents(body)) {
         let event: StreamEvent
@@ -189,7 +313,13 @@ export function createOpenAIResponsesConversation({
       if (signal.aborted) throw signal.reason
       if (!state.completed) throw new ModelError('interrupted', 'The connection closed before the reply finished.')
       items.push(...state.output)
-      yield { type: 'done', toolCalls: toolCallsIn(state.output), usage: state.usage }
+      if (state.usage) lastInputTokens = state.usage.inputTokens
+      yield {
+        type: 'done',
+        toolCalls: toolCallsIn(state.output),
+        usage: state.usage,
+        ...(compacted ? { compacted: true } : {}),
+      }
     },
   }
 }

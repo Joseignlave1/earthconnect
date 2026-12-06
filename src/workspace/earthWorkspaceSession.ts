@@ -48,6 +48,7 @@ export type Commands = {
   retry: () => void
   setProjection: (projection: 'globe' | 'plane') => void
   focus: (body: SolarFocus) => void
+  focusLocation: (body: 'earth' | 'moon' | 'mars', latitude: number, longitude: number) => void
   runShader: (source: string) => void
   /** Returns whether a running or waiting run was cancelled. */
   cancelShader: () => boolean
@@ -500,6 +501,13 @@ export class EarthWorkspaceSession implements Commands {
     this.focusBody = body
     if (body !== 'earth') this.projection = 'globe'
     this.renderer?.focusSolarBody(body)
+  }
+
+  focusLocation(body: 'earth' | 'moon' | 'mars', latitude: number, longitude: number) {
+    if (!coordinatesValid(latitude, longitude)) return
+    this.focusBody = body
+    if (body !== 'earth') this.projection = 'globe'
+    this.renderer?.focusLocation(body, latitude, longitude)
   }
 
   setProjection(value: 'globe' | 'plane') {

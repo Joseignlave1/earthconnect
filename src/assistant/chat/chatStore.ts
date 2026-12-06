@@ -1,6 +1,7 @@
 export type TextPart = { kind: 'text'; text: string }
-/** What the user approves before the assistant changes one of their files. */
+/** What the user approves before the assistant changes or deletes one of their files. */
 export type EditConfirmation = {
+  action?: 'edit' | 'delete'
   fileName: string
   edits: readonly { oldText: string; newText: string }[]
 }
@@ -16,6 +17,10 @@ export type ToolPart = {
   /** `awaiting`: the tool waits for the user to approve `confirmation`. */
   status: 'running' | 'awaiting' | 'ok' | 'error' | 'cancelled'
   detail?: string
+  /** Arguments passed to the tool call, shown when the user expands the tool row. */
+  input?: unknown
+  /** Tool result payload returned to the model, shown when the user expands the tool row. */
+  output?: unknown
   confirmation?: EditConfirmation
 }
 export type AssistantPart = TextPart | ToolPart
@@ -28,8 +33,21 @@ export type AssistantMessage = {
   status: 'streaming' | 'done' | 'stopped' | 'error'
   error?: string
 }
+export type ContextUsage = {
+  usedTokens: number
+  limitTokens: number
+  cachedTokens?: number
+  compactedCount?: number
+}
 export type ChatMessage = UserMessage | AssistantMessage
-export type ChatState = { messages: readonly ChatMessage[]; busy: boolean }
+export type ChatState = {
+  messages: readonly ChatMessage[]
+  busy: boolean
+  context?: ContextUsage
+  compacting?: boolean
+  compactError?: string
+}
+export type ChatCompactor = (signal: AbortSignal) => Promise<ContextUsage | undefined>
 
 /** One assistant reply in progress. The responder streams into it; the store owns the UI state. */
 export type ChatTurn = {
@@ -38,10 +56,14 @@ export type ChatTurn = {
   signal: AbortSignal
   appendText: (delta: string) => void
   startTool: (callId: string, name: string) => void
+  /** Record the parsed (or raw) arguments for an active tool call so the user can inspect them. */
+  setToolInput?: (callId: string, input: unknown) => void
   /** `cancelled`: the call did not run because the user skipped it; shown as neither success nor failure. */
-  finishTool: (callId: string, outcome: boolean | 'cancelled', detail?: string) => void
+  finishTool: (callId: string, outcome: boolean | 'cancelled', detail?: string, output?: unknown) => void
   /** Ask the user to approve a tool call. Resolves 'skip' if they skip it, or when the turn is stopped or cleared. */
   confirm: (callId: string, confirmation: EditConfirmation) => Promise<Approval>
+  /** Report the latest context-window usage so the UI can show a progress gauge. */
+  setContextUsage?: (usage: ContextUsage) => void
 }
 export type ChatResponder = (turn: ChatTurn) => Promise<void>
 
@@ -65,12 +87,54 @@ function finishedStatus(outcome: boolean | 'cancelled'): ToolPart['status'] {
   return outcome === 'cancelled' ? 'cancelled' : outcome ? 'ok' : 'error'
 }
 
+function finishToolPart(part: ToolPart, outcome: boolean | 'cancelled', detail?: string, output?: unknown): ToolPart {
+  return {
+    ...withStatus(part, finishedStatus(outcome)),
+    detail,
+    ...(output !== undefined ? { output } : {}),
+  }
+}
+
 function cancelRunningTools(parts: readonly AssistantPart[]): AssistantPart[] {
   return parts.map(part =>
     part.kind === 'tool' && (part.status === 'running' || part.status === 'awaiting')
       ? withStatus(part, 'cancelled')
       : part,
   )
+}
+
+export function sanitizeMessagesForStorage(messages: readonly ChatMessage[]): ChatMessage[] {
+  return messages.map(message =>
+    message.role === 'assistant'
+      ? {
+          ...message,
+          status: message.status === 'streaming' ? 'stopped' : message.status,
+          parts: cancelRunningTools(message.parts),
+        }
+      : message,
+  )
+}
+
+function maxMessageId(messages: readonly ChatMessage[]): number {
+  let max = 0
+  for (const message of messages) {
+    const match = /^m(\d+)$/.exec(message.id)
+    if (match) max = Math.max(max, Number(match[1]))
+  }
+  return max
+}
+
+function replaceReply(
+  messages: readonly ChatMessage[],
+  id: string,
+  change: (message: AssistantMessage) => AssistantMessage,
+): ChatMessage[] | undefined {
+  const index = messages.findIndex(message => message.id === id)
+  const message = messages[index]
+  if (message?.role !== 'assistant') return undefined
+  const next = [...messages]
+  next[index] = change(message)
+  return next
 }
 
 function updateToolPart(parts: readonly AssistantPart[], callId: string, change: (part: ToolPart) => ToolPart) {
@@ -82,6 +146,7 @@ function createPendingAnswers() {
   const pending = new Map<string, (approval: Approval) => void>()
   return {
     wait(callId: string, signal: AbortSignal) {
+      if (signal.aborted) return Promise.resolve<Approval>('skip')
       return new Promise<Approval>(resolve => {
         const settle = (approval: Approval) => {
           if (pending.get(callId) !== settle) return
@@ -104,6 +169,76 @@ const notConnected: ChatResponder = async ({ appendText }) => {
   appendText("The assistant isn't connected to a model yet. Your message is kept here for when it is.")
 }
 
+type TurnOps = {
+  replyId: string
+  history: readonly ChatMessage[]
+  signal: AbortSignal
+  live: () => boolean
+  updateReply: (id: string, change: (message: AssistantMessage) => AssistantMessage) => void
+  updateTool: (replyId: string, callId: string, change: (part: ToolPart) => ToolPart) => void
+  askUser: (replyId: string, callId: string, confirmation: EditConfirmation, signal: AbortSignal) => Promise<Approval>
+  setContext: (context: ContextUsage) => void
+}
+
+function buildTurn(ops: TurnOps): ChatTurn {
+  return {
+    history: ops.history,
+    signal: ops.signal,
+    appendText: delta => {
+      if (!ops.live() || !delta) return
+      ops.updateReply(ops.replyId, message => ({ ...message, parts: appendText(message.parts, delta) }))
+    },
+    startTool: (callId, name) => {
+      if (!ops.live()) return
+      ops.updateReply(ops.replyId, message => ({
+        ...message,
+        parts: [...message.parts, { kind: 'tool', callId, name, status: 'running' }],
+      }))
+    },
+    setToolInput: (callId, input) => {
+      if (ops.live()) ops.updateTool(ops.replyId, callId, part => ({ ...part, input }))
+    },
+    finishTool: (callId, outcome, detail, output) => {
+      if (ops.live()) ops.updateTool(ops.replyId, callId, part => finishToolPart(part, outcome, detail, output))
+    },
+    confirm: (callId, confirmation) =>
+      ops.live() ? ops.askUser(ops.replyId, callId, confirmation, ops.signal) : Promise.resolve<Approval>('skip'),
+    setContextUsage: context => {
+      if (ops.live()) ops.setContext(context)
+    },
+  }
+}
+
+function withoutCompacting(state: ChatState, busy: boolean, extra?: { context?: ContextUsage; compactError?: string }) {
+  const next: ChatState = { ...state, busy }
+  delete next.compacting
+  delete next.compactError
+  if (extra?.context) next.context = extra.context
+  if (extra?.compactError) next.compactError = extra.compactError
+  return next
+}
+
+async function runCompaction(
+  compactor: ChatCompactor,
+  signal: AbortSignal,
+  live: () => boolean,
+  getState: () => ChatState,
+  setState: (next: ChatState) => void,
+) {
+  setState({ ...withoutCompacting(getState(), true), compacting: true })
+  try {
+    const context = await compactor(signal)
+    if (live()) setState(withoutCompacting(getState(), false, { context }))
+    return Boolean(context)
+  } catch (error) {
+    if (live()) {
+      const compactError = error instanceof Error ? error.message : String(error)
+      setState(withoutCompacting(getState(), false, { compactError }))
+    }
+    return false
+  }
+}
+
 /**
  * Chat state kept outside React, so the conversation survives the chat tab moving, hiding, or
  * closing. Compatible with useSyncExternalStore.
@@ -112,6 +247,7 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
   let state: ChatState = { messages: [], busy: false }
   let responder = initialResponder
   let resetResponder: (() => void) | undefined
+  let compactor: ChatCompactor | undefined
   let controller: AbortController | undefined
   const answers = createPendingAnswers()
   let nextId = 0
@@ -123,12 +259,8 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
   }
 
   function updateReply(id: string, change: (message: AssistantMessage) => AssistantMessage) {
-    const index = state.messages.findIndex(message => message.id === id)
-    const message = state.messages[index]
-    if (message?.role !== 'assistant') return
-    const messages = [...state.messages]
-    messages[index] = change(message)
-    set({ ...state, messages })
+    const messages = replaceReply(state.messages, id, change)
+    if (messages) set({ ...state, messages })
   }
 
   function updateTool(replyId: string, callId: string, change: (part: ToolPart) => ToolPart) {
@@ -152,33 +284,13 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
     const user: UserMessage = { id: `m${++nextId}`, role: 'user', text: content }
     const reply: AssistantMessage = { id: `m${++nextId}`, role: 'assistant', parts: [], status: 'streaming' }
     const history = [...state.messages, user]
-    const turnController = new AbortController()
-    controller = turnController
+    const turnController = (controller = new AbortController())
     const { signal } = turnController
-    set({ messages: [...history, reply], busy: true })
+    set(withoutCompacting({ ...state, messages: [...history, reply] }, true))
 
     const live = () => !signal.aborted && controller === turnController
-    const turn: ChatTurn = {
-      history,
-      signal,
-      appendText: delta => {
-        if (!live() || !delta) return
-        updateReply(reply.id, message => ({ ...message, parts: appendText(message.parts, delta) }))
-      },
-      startTool: (callId, name) => {
-        if (!live()) return
-        updateReply(reply.id, message => ({
-          ...message,
-          parts: [...message.parts, { kind: 'tool', callId, name, status: 'running' }],
-        }))
-      },
-      finishTool: (callId, outcome, detail) => {
-        if (!live()) return
-        updateTool(reply.id, callId, part => ({ ...withStatus(part, finishedStatus(outcome)), detail }))
-      },
-      confirm: (callId, confirmation) =>
-        live() ? askUser(reply.id, callId, confirmation, signal) : Promise.resolve<Approval>('skip'),
-    }
+    const setContext = (context: ContextUsage) => set({ ...state, context })
+    const turn = buildTurn({ replyId: reply.id, history, signal, live, updateReply, updateTool, askUser, setContext })
 
     try {
       await responder(turn)
@@ -194,6 +306,20 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
     return true
   }
 
+  async function compact() {
+    if (!compactor || state.busy || state.messages.length === 0) return false
+    const turnController = (controller = new AbortController())
+    const live = () => !turnController.signal.aborted && controller === turnController
+    try {
+      return await runCompaction(compactor, turnController.signal, live, () => state, set)
+    } finally {
+      if (controller === turnController) {
+        controller = undefined
+        if (state.busy || state.compacting) set(withoutCompacting(state, false))
+      }
+    }
+  }
+
   function stop() {
     const active = controller
     if (!active) return
@@ -201,7 +327,7 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
     controller = undefined
     active.abort()
     if (reply?.role === 'assistant' && reply.status === 'streaming') settle(reply.id, 'stopped')
-    set({ ...state, busy: false })
+    set(withoutCompacting(state, false))
   }
 
   function clear() {
@@ -211,26 +337,27 @@ export function createChatStore(initialResponder: ChatResponder = notConnected) 
     set({ messages: [], busy: false })
   }
 
+  function hydrate(saved: { messages: readonly ChatMessage[]; context?: ContextUsage }) {
+    if (state.messages.length > 0 || state.busy || !saved.messages.length) return false
+    const messages = sanitizeMessagesForStorage(saved.messages)
+    nextId = Math.max(nextId, maxMessageId(messages))
+    set({ messages, busy: false, ...(saved.context ? { context: saved.context } : {}) })
+    return true
+  }
+
   return {
     getSnapshot: () => state,
-    subscribe(listener: () => void) {
-      listeners.add(listener)
-      return () => {
-        listeners.delete(listener)
-      }
-    },
+    subscribe: (listener: () => void) => (listeners.add(listener), () => void listeners.delete(listener)),
     send,
+    compact,
     stop,
     clear,
-    /** The user's answer to a tool call in the `awaiting` state. */
+    hydrate,
     answer: answers.answer,
-    /**
-     * Replace how replies are produced (the model tool loop, T-06). `reset` forgets the responder's own history and
-     * runs when the conversation is cleared.
-     */
-    setResponder(next: ChatResponder, reset?: () => void) {
+    setResponder(next: ChatResponder, reset?: () => void, compactNow?: ChatCompactor) {
       responder = next
       resetResponder = reset
+      compactor = compactNow
     },
   }
 }

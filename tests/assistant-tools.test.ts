@@ -23,6 +23,7 @@ const validInputs = {
     edits: [{ oldText: 'return 0.0;', newText: 'return 1.0;' }],
   },
   create_shader: { name: 'jezero.wgsl', source: 'fn score(cell: EarthCell) -> f32 { return 0.0; }' },
+  delete_shader: { fileId: 'assistant-jezero' },
   run_shader: { fileId: 'assistant-jezero' },
   get_score_summary: { fileId: 'assistant-jezero' },
   rank_regions: { fileId: 'assistant-jezero', limit: 3 },
@@ -58,10 +59,17 @@ function invalid(name: string, input: unknown, path: string, field?: string) {
 test('catalogue has exactly the ordered, unique snake_case tools and staged capabilities', () => {
   const names = ASSISTANT_TOOLS.map(tool => tool.name)
   assert.deepEqual(names, Object.keys(validInputs))
-  assert.equal(names.length, 14)
-  assert.equal(new Set(names).size, 14)
+  assert.equal(names.length, 15)
+  assert.equal(new Set(names).size, 15)
   for (const name of names) assert.match(name, /^[a-z]+(?:_[a-z]+)*$/)
-  for (const name of ['edit_shader', 'create_shader', 'rank_regions', 'inspect_cell', 'compare_region']) {
+  for (const name of [
+    'edit_shader',
+    'create_shader',
+    'delete_shader',
+    'rank_regions',
+    'inspect_cell',
+    'compare_region',
+  ]) {
     assert.ok(names.includes(name as ToolName))
   }
   for (const [availability, name] of [

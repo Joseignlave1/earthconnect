@@ -195,6 +195,19 @@ const handlers: Handlers = {
     return { fileId: id, name, version: sourceVersion(text) }
   },
 
+  delete_shader: ({ fileId }, context) => {
+    if (!context.host.deleteFile) notAvailable('File deletion is not available in this workspace.')
+    const file = requireFile(context, fileId)
+    if (!context.host.deleteFile(fileId)) {
+      throw new ToolFailure(
+        'INVALID_ARGUMENTS',
+        `Built-in file ${file.name} cannot be deleted. Only custom shader or helper files can be deleted.`,
+        { fileId },
+      )
+    }
+    return { fileId, name: file.name }
+  },
+
   run_shader: runShader,
 
   get_score_summary: ({ fileId }, context) => {

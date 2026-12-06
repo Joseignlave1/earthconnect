@@ -83,6 +83,13 @@ export function fakeHost(written: string[] = [], extra: Record<string, unknown> 
       files.push({ id, name, kind, closed: false, source })
       return { id }
     },
+    deleteFile(id: string) {
+      if (id === 'score') return false
+      const index = files.findIndex(entry => entry.id === id)
+      if (index < 0) return false
+      files.splice(index, 1)
+      return true
+    },
     ...extra,
   } as unknown as AssistantToolHost
   return host

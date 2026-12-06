@@ -1,8 +1,8 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
 import { isAllowedOrigin, parseAllowedOrigins } from '../assistant-proxy/src/cors.ts'
-import { type Env, handleRequest, RESPONSES_ROUTE } from '../assistant-proxy/src/proxy.ts'
-import { OPENAI_RESPONSES_URL } from '../assistant-proxy/src/openai.ts'
+import { COMPACT_ROUTE, type Env, handleRequest, RESPONSES_ROUTE } from '../assistant-proxy/src/proxy.ts'
+import { OPENAI_COMPACT_URL, OPENAI_RESPONSES_URL } from '../assistant-proxy/src/openai.ts'
 
 const SITE = 'https://earth-connect.pages.dev'
 const URL_BASE = 'https://proxy.example.workers.dev'
@@ -273,4 +273,61 @@ test('an unreachable provider becomes a 502', async () => {
   })
   assert.equal(response.status, 502)
   assert.equal((await errorOf(response)).code, 'upstream_unreachable')
+})
+
+test('forwards /v1/responses/compact with the proxy model and accepts compaction items on both routes', async () => {
+  const { calls, upstream } = fakeUpstream(() =>
+    Response.json({
+      object: 'response.compaction',
+      output: [{ type: 'compaction', encrypted_content: 'opaque-compact' }],
+    }),
+  )
+  const compactReq = new Request(`${URL_BASE}${COMPACT_ROUTE}`, {
+    method: 'POST',
+    headers: { origin: SITE, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      instructions: 'Be brief.',
+      input: [
+        { role: 'user', content: 'first' },
+        { type: 'compaction', encrypted_content: 'prev-compact' },
+      ],
+    }),
+  })
+  const compacted = await handleRequest(compactReq, env, upstream)
+  assert.equal(compacted.status, 200)
+  assert.equal(calls[0].url, OPENAI_COMPACT_URL)
+  assert.deepEqual(calls[0].body, {
+    model: 'test-model',
+    instructions: 'Be brief.',
+    input: [
+      { role: 'user', content: 'first' },
+      { type: 'compaction', encrypted_content: 'prev-compact' },
+    ],
+  })
+
+  const rejected = await handleRequest(
+    new Request(`${URL_BASE}${COMPACT_ROUTE}`, {
+      method: 'POST',
+      headers: { origin: SITE, 'content-type': 'application/json' },
+      body: JSON.stringify({ input: [{ role: 'user', content: 'x' }], stream: true }),
+    }),
+    env,
+    upstream,
+  )
+  assert.equal(rejected.status, 400)
+  assert.match((await errorOf(rejected)).message, /"stream" is not accepted/)
+
+  const followup = await handleRequest(
+    post({
+      input: [
+        { type: 'compaction', encrypted_content: 'opaque-compact' },
+        { role: 'user', content: 'next' },
+      ],
+      stream: true,
+    }),
+    env,
+    upstream,
+  )
+  assert.equal(followup.status, 200)
+  assert.equal(calls[1].url, OPENAI_RESPONSES_URL)
 })
