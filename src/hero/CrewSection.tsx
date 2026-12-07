@@ -5,7 +5,7 @@ import { AnimatePresence, m } from 'motion/react'
 import { useEffect, useRef, useState } from 'react'
 import { EARTH_CONNECT_WORDMARK } from './constellationData.ts'
 import { CrewPortraitStage } from './CrewPortraitStage.tsx'
-import { formatCoord, TEAM_MEMBERS, type TeamMember } from './editorialData.ts'
+import { formatCoord, TEAM_MEMBERS, UCU_MAIN_BUILDING, type TeamMember } from './editorialData.ts'
 import { CoordFlow, EdTooltip } from './editorialUi.tsx'
 import { observeSection } from './sectionVisibility.ts'
 
@@ -159,12 +159,18 @@ function CrewBio({
         </m.div>
       </AnimatePresence>
 
-      <p className="crew-person-coord" aria-label={`Born at ${formatCoord(activeMember.lat, activeMember.lon, 4)}`}>
-        <EdTooltip label="Birthplace coordinates">
-          <span className="crew-coord-trigger">
+      <p className="crew-person-coord">
+        <EdTooltip label="Project for an UCU subject">
+          <a
+            className="crew-coord-trigger"
+            href={UCU_MAIN_BUILDING.mapsUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`Universidad Católica del Uruguay main building (${formatCoord(activeMember.lat, activeMember.lon, 4)}) — open in Google Maps`}
+          >
             <MapPin className="ed-icon" size={14} strokeWidth={1.75} aria-hidden="true" />
             <CoordFlow lat={activeMember.lat} lon={activeMember.lon} decimals={4} />
-          </span>
+          </a>
         </EdTooltip>
       </p>
 

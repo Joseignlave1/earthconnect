@@ -273,6 +273,14 @@ fn score(cell: EarthCell) -> f32 {
 
 const RICKROLL_URL = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
 
+/** Universidad Católica del Uruguay — Sede Central (Av. 8 de Octubre 2738, Montevideo). */
+export const UCU_MAIN_BUILDING = {
+  lat: -34.8887,
+  lon: -56.159,
+  mapsUrl:
+    'https://www.google.com/maps/search/?api=1&query=Universidad+Cat%C3%B3lica+del+Uruguay+Sede+Central%2C+Av.+8+de+Octubre+2738%2C+Montevideo',
+} as const
+
 export type CrewPortraitWarp = {
   /** 2D pull direction in image UV space pointing toward the vanishing tail tip. */
   pullDir: readonly [number, number]
@@ -299,24 +307,20 @@ export type TeamMember = {
   socials: readonly { label: string; href: string }[]
 }
 
-const PLACEHOLDER_SOCIALS = [
-  { label: 'GitHub', href: RICKROLL_URL },
-  { label: 'LinkedIn', href: RICKROLL_URL },
-  { label: 'Website', href: RICKROLL_URL },
-] as const
+const LINKEDIN_RICKROLL = { label: 'LinkedIn', href: RICKROLL_URL } as const
+const TWITTER_EASTER_EGG = { label: 'Twitter', href: RICKROLL_URL } as const
 
 /**
  * Six equal team credits (alphabetical, author last).
- * Swap placeholder roles, bios, hometown/hospital coordinates, and social links when ready.
  */
 export const TEAM_MEMBERS: readonly TeamMember[] = [
   {
     id: 'diego',
     name: 'Diego',
-    role: 'Role placeholder',
-    bio: 'Short personal note or what you worked on goes here. Still trying to rescue the laptop before spaghettification.',
-    lat: -34.9011,
-    lon: -56.1645,
+    role: 'Assistant Contracts & Documentation',
+    bio: 'Designed the assistant tool contract, coordinated the task roadmap, and led the Space Apps pitch and technical documentation. Still trying to rescue the laptop before spaghettification.',
+    lat: UCU_MAIN_BUILDING.lat,
+    lon: UCU_MAIN_BUILDING.lon,
     portrait: diegoPortrait,
     mask: diegoMask,
     warp: { pullDir: [0.78, 0.62], pivot: [0.54, 0.44] },
@@ -326,77 +330,89 @@ export const TEAM_MEMBERS: readonly TeamMember[] = [
     },
     portraitAlt:
       'Stylized astronaut in a Z-2 spacesuit lunging for a floating laptop while spaghettifying into the black hole',
-    socials: PLACEHOLDER_SOCIALS,
+    socials: [{ label: 'GitHub', href: 'https://github.com/drenaldin' }, LINKEDIN_RICKROLL, TWITTER_EASTER_EGG],
   },
   {
     id: 'joaquin',
     name: 'Joaquín',
-    role: 'Role placeholder',
-    bio: 'Short personal note or what you worked on goes here. Heroically bracing both space boots against empty vacuum.',
-    lat: -34.9011,
-    lon: -56.1645,
+    role: 'Assistant Runtime & Chat Workspace',
+    bio: 'Built the in-editor AI assistant, tool-calling loop, workspace host hooks, and Responses API proxy, plus the Space Apps submission docs. Heroically bracing both space boots against empty vacuum.',
+    lat: UCU_MAIN_BUILDING.lat,
+    lon: UCU_MAIN_BUILDING.lon,
     portrait: joaquinPortrait,
     mask: joaquinMask,
     warp: { pullDir: [0.86, 0.51], pivot: [0.42, 0.42] },
     portraitAlt:
       'Stylized chunky astronaut in a Mark III spacesuit bracing both hands against empty space while spaghettifying',
-    socials: PLACEHOLDER_SOCIALS,
+    socials: [{ label: 'GitHub', href: 'https://github.com/joaquin-arzuaga' }, LINKEDIN_RICKROLL, TWITTER_EASTER_EGG],
   },
   {
     id: 'micaela',
     name: 'Micaela',
-    role: 'Role placeholder',
-    bio: 'Short personal note or what you worked on goes here. Hanging on to absolutely nothing by one EVA glove.',
-    lat: -34.9011,
-    lon: -56.1645,
+    role: 'Shader UX & Data Reference',
+    bio: 'Built the WGSL field documentation, geology filter selector, planetary metadata catalog, and Earth-to-Moon/Mars comparability checks. Hanging on to absolutely nothing by one EVA glove.',
+    lat: UCU_MAIN_BUILDING.lat,
+    lon: UCU_MAIN_BUILDING.lon,
     portrait: micaelaPortrait,
     mask: micaelaMask,
     warp: { pullDir: [0.76, 0.65], pivot: [0.4, 0.4] },
     portraitAlt:
       'Stylized astronaut in a Gemini spacesuit pinching empty space above her helmet while her legs spaghettify',
-    socials: PLACEHOLDER_SOCIALS,
+    socials: [{ label: 'GitHub', href: 'https://github.com/micaelacrocco' }, LINKEDIN_RICKROLL, TWITTER_EASTER_EGG],
   },
   {
     id: 'nacho',
     name: 'Nacho',
-    role: 'Role placeholder',
-    bio: 'Short personal note or what you worked on goes here. Tumbling sideways into the event horizon at orbital velocity.',
-    lat: -34.9011,
-    lon: -56.1645,
+    role: 'Frontend & Technical Pitch',
+    bio: 'Bootstrapped the Earth Connect repository and Space Apps demo frontend, and delivered the technical pitch that earned a Special Mention. Tumbling sideways into the event horizon at orbital velocity.',
+    lat: UCU_MAIN_BUILDING.lat,
+    lon: UCU_MAIN_BUILDING.lon,
     portrait: nachoPortrait,
     mask: nachoMask,
     warp: { pullDir: [-0.998, 0.055], pivot: [0.6, 0.48] },
     portraitAlt:
       'Stylized astronaut in an orange ACES suit tumbling sideways with spiral eyes while spaghettifying into the void',
-    socials: PLACEHOLDER_SOCIALS,
+    socials: [
+      { label: 'GitHub', href: 'https://github.com/Joseignlave1' },
+      { label: 'LinkedIn', href: 'https://www.linkedin.com/in/jose-ignacio-lavecchia-suarez/' },
+      TWITTER_EASTER_EGG,
+    ],
   },
   {
     id: 'roy',
     name: 'Roy',
-    role: 'Role placeholder',
-    bio: 'Short personal note or what you worked on goes here. Has made peace with the curvature of spacetime.',
-    lat: -34.9011,
-    lon: -56.1645,
+    role: 'Analysis Tools & Workspace UX',
+    bio: 'Built the point inspection panel, comparative terrain charts, geographic search bounds, and reproducible CSV/JSON exports, and closed the Space Apps pitch. Has made peace with the curvature of spacetime.',
+    lat: UCU_MAIN_BUILDING.lat,
+    lon: UCU_MAIN_BUILDING.lon,
     portrait: royPortrait,
     mask: royMask,
     warp: { pullDir: [0.77, 0.64], pivot: [0.46, 0.38] },
     portraitAlt:
       'Stylized astronaut in a silver Mercury suit shrugging serenely while spaghettifying into the black hole',
-    socials: PLACEHOLDER_SOCIALS,
+    socials: [
+      { label: 'GitHub', href: 'https://github.com/royarispe' },
+      { label: 'LinkedIn', href: 'https://www.linkedin.com/in/royarispe' },
+      TWITTER_EASTER_EGG,
+    ],
   },
   {
     id: 'cristian',
     name: 'Cristian',
-    role: 'Tech Lead',
-    bio: 'Short personal note or what you worked on goes here. Currently losing a fight with a gravitational singularity.',
-    lat: -34.9011,
-    lon: -56.1645,
+    role: 'Tech Lead · Rendering & Compute',
+    bio: 'Architected the WebGPU scoring engine, planetary terrain and dataset pipelines, Monaco WGSL workbench, and 3D hero—and stitched the whole platform together. Currently losing a fight with a gravitational singularity.',
+    lat: UCU_MAIN_BUILDING.lat,
+    lon: UCU_MAIN_BUILDING.lon,
     portrait: cristianPortrait,
     mask: cristianMask,
     warp: { pullDir: [0.79, 0.61], pivot: [0.48, 0.42] },
     portraitAlt:
       'Stylized astronaut in an EMU spacesuit clutching his gold-visored helmet in mock panic while spaghettifying',
-    socials: PLACEHOLDER_SOCIALS,
+    socials: [
+      { label: 'GitHub', href: 'https://github.com/CrisRPia' },
+      { label: 'LinkedIn', href: 'https://www.linkedin.com/in/cristian-maria-rodr%C3%ADguez-piastri-844718348/' },
+      TWITTER_EASTER_EGG,
+    ],
   },
 ]
 
@@ -432,7 +448,7 @@ export const COPILOT_EXAMPLES: readonly CopilotExample[] = [
     file: 'shackleton.wgsl',
     prompt: 'Build a comparison for Shackleton Crater rim on the lunar south pole.',
     steps: [
-      { call: 'moon_point(-89.54, 0.0)', detail: 'Fetched LRO 1 km slope & 21 km rim prominence' },
+      { call: 'sample_planetary_point("moon", -89.54, 0.0)', detail: 'Fetched LRO 1 km slope & 21 km rim prominence' },
       { call: 'create_shader("shackleton.wgsl")', detail: 'Compiled live · 31.8M Earth cells scored' },
     ],
     snippet: [
@@ -448,7 +464,7 @@ export const COPILOT_EXAMPLES: readonly CopilotExample[] = [
     prompt: 'Why did southern Namibia outscore the Atacama on this rule?',
     steps: [
       { call: 'inspect_cell(-26.28, 15.55)', detail: '5 km relief 98 m · 21 km basin 435 m · 62 mm/yr' },
-      { call: 'compare_region("Atacama")', detail: 'Higher regional relief (890 m) penalized basin match' },
+      { call: 'inspect_cell(-23.86, -69.13)', detail: 'Atacama: higher regional relief (890 m) penalized basin match' },
     ],
     snippet: [
       { code: '// Namib Escarpment: score 0.99 · TPI -118 m · bare 0.94' },

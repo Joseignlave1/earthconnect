@@ -1,5 +1,5 @@
 import { Tabs } from '@base-ui/react/tabs'
-import { ChevronRight, FileCode2, Sparkles } from 'lucide-react'
+import { ChevronRight, FileCode2 } from 'lucide-react'
 import { AnimatePresence, m } from 'motion/react'
 import { useState } from 'react'
 import { COPILOT_EXAMPLES } from './editorialData.ts'
@@ -15,10 +15,6 @@ export function CopilotSection() {
     <section className="copilot-section ed-grid" aria-label="Workspace AI assistant">
       <div className="copilot-grid-pattern" aria-hidden="true" />
       <header className="copilot-head">
-        <p className="ed-folio">
-          <Sparkles className="ed-icon" size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>In development</span>
-        </p>
         <h2 className="copilot-heading">Ask in plain language. Edit the shader when you want.</h2>
       </header>
 

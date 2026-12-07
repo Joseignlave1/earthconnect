@@ -266,7 +266,16 @@
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
-  cursor: default;
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 180ms ease;
+}
+
+.crew-coord-trigger:hover,
+.crew-coord-trigger:focus-visible {
+  color: #ffffff;
+  outline: none;
 }
 
 .crew-socials {
