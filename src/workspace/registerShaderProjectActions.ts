@@ -1,8 +1,17 @@
-import { getService, IContextKeyService, IEditorGroupsService, IQuickInputService } from '@codingame/monaco-vscode-api'
+import {
+  getService,
+  IContextKeyService,
+  IEditorGroupsService,
+  IEditorService,
+  IQuickInputService,
+} from '@codingame/monaco-vscode-api'
 import { Codicon } from '@codingame/monaco-vscode-api/vscode/vs/base/common/codicons'
 import { KeyCode, KeyMod } from '@codingame/monaco-vscode-api/vscode/vs/base/common/keyCodes'
 import { URI } from '@codingame/monaco-vscode-api/vscode/vs/base/common/uri'
 import { DisposableStore } from '@codingame/monaco-vscode-api/vscode/vs/base/common/lifecycle'
+import { isCodeEditor } from '@codingame/monaco-vscode-api/vscode/vs/editor/browser/editorBrowser'
+import { Range } from '@codingame/monaco-vscode-api/vscode/vs/editor/common/core/range'
+import { MessageController } from '@codingame/monaco-vscode-api/vscode/vs/editor/contrib/message/browser/messageController'
 import { MenuId, MenuRegistry } from '@codingame/monaco-vscode-api/vscode/vs/platform/actions/common/actions'
 import {
   CommandsRegistry,
@@ -15,6 +24,8 @@ import {
 } from '@codingame/monaco-vscode-api/vscode/vs/platform/keybinding/common/keybindingsRegistry'
 import { assistantChatScheme } from './assistantChatEditor'
 import { registerFixWithAssistant } from './assistantQuickFix'
+import { dataReferenceScheme } from './dataReferenceEditor'
+import { buildLithologyGuard, LITHOLOGY_CATEGORIES } from './lithologyCategories'
 import { isBuiltInShaderFile, type ShaderFile, type ShaderFileKind } from './shaderProject'
 import { getPreviewFileId, shaderPreviewScheme } from './shaderPreviewEditor'
 import { getFileId } from './shaderWorkbench'
@@ -31,12 +42,14 @@ type ProjectActions = {
   onShowPreview: (id: string) => Promise<void>
   onRevealSource: (id: string) => Promise<void>
   onOpenAssistant: () => Promise<void>
+  onOpenDataReference: () => Promise<void>
 }
 
 const editorIsWgsl = ContextKeyExpr.equals('resourceLangId', wgslLanguageId)
 const editorIsPreview = ContextKeyExpr.equals('resourceScheme', shaderPreviewScheme)
 const editorIsAssistant = ContextKeyExpr.equals('resourceScheme', assistantChatScheme)
-const editorIsProject = ContextKeyExpr.or(editorIsWgsl, editorIsPreview, editorIsAssistant)
+const editorIsReference = ContextKeyExpr.equals('resourceScheme', dataReferenceScheme)
+const editorIsProject = ContextKeyExpr.or(editorIsWgsl, editorIsPreview, editorIsAssistant, editorIsReference)
 const vimKey = 'earthWgsl.vimEnabled'
 const closedFilesKey = 'earthWgsl.hasClosedFiles'
 const deletableFilesKey = 'earthWgsl.hasDeletableFiles'
@@ -75,6 +88,66 @@ function registerOpenAssistant(store: DisposableStore, open: () => Promise<void>
       weight: KeybindingWeight.WorkbenchContrib,
     }),
   )
+}
+
+function registerOpenDataReference(store: DisposableStore, open: () => Promise<void>) {
+  const command = { id: 'earthWgsl.openDataReference', title: 'Open Data Reference', icon: Codicon.book }
+  store.add(CommandsRegistry.registerCommand(command.id, open))
+  store.add(
+    MenuRegistry.appendMenuItem(MenuId.EditorTitle, {
+      command,
+      when: ContextKeyExpr.and(editorIsProject, editorIsReference.negate()),
+      group: 'navigation',
+      order: 11,
+    }),
+  )
+  store.add(MenuRegistry.appendMenuItem(MenuId.CommandPalette, { command, group: '2_wgsl' }))
+}
+
+function activeShaderEditor(service: IEditorService) {
+  const editor = service.activeTextEditorControl
+  if (!isCodeEditor(editor)) return
+  const model = editor.getModel()
+  const fileId = getFileId(service.activeEditor?.resource)
+  if (fileId && model?.getLanguageId() === wgslLanguageId && fileId === getFileId(model.uri)) return { editor, model }
+}
+
+function registerLithologyFilter(store: DisposableStore, quickInput: IQuickInputService) {
+  const command = { id: 'earthWgsl.insertLithologyFilter', title: 'Earth Connect: Insert Geology (Lithology) Filter…' }
+  store.add(
+    CommandsRegistry.registerCommand(command.id, async accessor => {
+      const service = accessor.get(IEditorService)
+      const active = activeShaderEditor(service)
+      if (!active) return
+      const picked = await quickInput.pick(
+        LITHOLOGY_CATEGORIES.map(({ code, label, shortCode }) => ({
+          code,
+          label,
+          description: `${shortCode} · ${code}`,
+        })),
+        { title: command.title, placeHolder: 'Select a lithology to keep in the score' },
+      )
+      if (!picked) return
+      const current = activeShaderEditor(service)
+      if (current?.editor !== active.editor || current.model !== active.model) return
+      const { editor, model } = current
+      const guard = buildLithologyGuard(model.getValue(), picked.code)
+      if (!guard) {
+        MessageController.get(editor)?.showMessage(
+          'This file needs a score function that takes an EarthCell and returns f32 to insert a lithology filter.',
+          editor.getPosition() ?? model.getPositionAt(0),
+        )
+        return
+      }
+      const range = Range.fromPositions(model.getPositionAt(guard.insertOffset))
+      editor.pushUndoStop()
+      editor.executeEdits(command.id, [{ range, text: guard.text }])
+      editor.pushUndoStop()
+    }),
+  )
+  for (const menu of [MenuId.CommandPalette, MenuId.EditorTitle, MenuId.EditorContext]) {
+    store.add(MenuRegistry.appendMenuItem(menu, { command, when: editorIsWgsl, group: '2_wgsl', order: 7 }))
+  }
 }
 
 function createDeleteFileHandler(project: ProjectActions, quickInput: IQuickInputService): ICommandHandler {
@@ -194,7 +267,9 @@ export async function registerShaderProjectActions(project: ProjectActions) {
     store.add(MenuRegistry.appendMenuItem(menu, { command: revealSource, when: editorIsPreview, group: '2_wgsl' }))
     store.add(MenuRegistry.appendMenuItem(menu, { command: deleteFile, when: canDeleteFile, group: '2_wgsl' }))
   }
+  registerLithologyFilter(store, quickInput)
   registerOpenAssistant(store, project.onOpenAssistant)
+  registerOpenDataReference(store, project.onOpenDataReference)
   registerFixWithAssistant(store, project.onOpenAssistant)
   store.add(
     MenuRegistry.appendMenuItem(MenuId.EditorContext, {

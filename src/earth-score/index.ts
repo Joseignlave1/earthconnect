@@ -1,6 +1,6 @@
 import { raceAbort } from './abort.ts'
 import { createDecoderPool } from './decoder-pool.ts'
-import { makeScorePipeline, prepareScoreShader } from './custom-shader.ts'
+import { makeScorePipeline, prepareScoreShader, type GeographicRegion } from './custom-shader.ts'
 import { EPB2_MAGIC, Epb2GpuUnpacker } from './epb2-gpu.ts'
 import { checkedGpu, checkDeviceLimits, deviceLifetime } from './gpu.ts'
 import { GUARDED_GPU_SLICE_BUDGET_MS, isGpuFrameGuarded, waitForGpuFrameYield } from './gpuFrameGuard.ts'
@@ -19,7 +19,12 @@ export {
   SCORE_SHADER_PRELUDE,
   ScoreShaderError,
 } from './custom-shader.ts'
-export type { EarthCellFieldDescriptor, ScoreShaderDiagnostic, ScoreShaderFieldDescriptor } from './custom-shader.ts'
+export type {
+  EarthCellFieldDescriptor,
+  GeographicRegion,
+  ScoreShaderDiagnostic,
+  ScoreShaderFieldDescriptor,
+} from './custom-shader.ts'
 export { freezePlanetaryShaderPoint } from './planetShaderSchema.ts'
 export type {
   PlanetaryShaderCall,
@@ -51,7 +56,12 @@ export type EarthScore = Readonly<{
   /** Generate editable WGSL for a validated criteria query on this dataset. */
   queryShaderSource(query: EarthQuery): string
   /** Compile and dispatch a WGSL module with an EarthCell scoring function. */
-  dispatchShader(source: string, signal?: AbortSignal, points?: PlanetaryShaderData): Promise<void>
+  dispatchShader(
+    source: string,
+    signal?: AbortSignal,
+    points?: PlanetaryShaderData,
+    region?: GeographicRegion | null,
+  ): Promise<void>
   /**
    * Read the measurement and coverage fields of up to MAX_CELL_READS cells by global address, in
    * input order. A field is null where the source has no data; an address outside the dataset is null.
@@ -73,7 +83,7 @@ export type PackedScoreProgram = Readonly<{
   checkCurrent(): void
 }>
 
-type ShaderOptions = { signal?: AbortSignal; points?: PlanetaryShaderData }
+export type ShaderOptions = { signal?: AbortSignal; points?: PlanetaryShaderData; region?: GeographicRegion | null }
 
 export type PackedEarthScore = EarthScore &
   Readonly<{
@@ -405,7 +415,11 @@ function createShaderRunner(
 
     return {
       clear: pipelines.clear,
-      async run<T>(source: string, { signal, points }: ShaderOptions, execute: (shader: ShaderRun) => Promise<T>) {
+      async run<T>(
+        source: string,
+        { signal, points, region }: ShaderOptions,
+        execute: (shader: ShaderRun) => Promise<T>,
+      ) {
         signal?.throwIfAborted()
         checkActive()
         const limits = device.limits
@@ -415,7 +429,7 @@ function createShaderRunner(
         ) {
           throw new Error('The planetary point data exceeds the device’s storage binding limit.')
         }
-        const shader = prepareScoreShader(source, manifest, points, publication)
+        const shader = prepareScoreShader(source, manifest, points, publication, region)
         const pointData = samples?.length ? packPlanetaryShaderPoints(samples) : undefined
         const revision = ++shaderRevision
         function checkCurrent() {
@@ -510,8 +524,13 @@ function createShaderDispatcher(
     get chunks() {
       return standaloneOutputs().outputs
     },
-    dispatchShader(source: string, signal?: AbortSignal, points?: PlanetaryShaderData) {
-      return standalone.run(source, { signal, points }, async shader => {
+    dispatchShader(
+      source: string,
+      signal?: AbortSignal,
+      points?: PlanetaryShaderData,
+      region?: GeographicRegion | null,
+    ) {
+      return standalone.run(source, { signal, points, region }, async shader => {
         const { chunks } = await checkedGpu(device, standaloneOutputs, 'Allocating the Earth Score outputs')
         await runStandaloneBatches(device, resources, chunks, shader, signal)
       })

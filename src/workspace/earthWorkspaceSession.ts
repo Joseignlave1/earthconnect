@@ -7,9 +7,9 @@ import {
   type PlanetaryShaderSample,
 } from '../earth-score/index.ts'
 import { ScoreShaderError } from '../earth-score/custom-shader.ts'
-import { friendlyApiError } from '../earthIndexApi.ts'
+import { friendlyApiError, type SampleResult } from '../earthIndexApi.ts'
 import type { BodyId } from '../explorerData.ts'
-import type { ScoreSite } from '../shader-test/computed-score-layout.ts'
+import { topScoreSites, type ScoreSite } from '../shader-test/computed-score-layout.ts'
 import type { ScoreDistribution } from '../shader-test/score-style.ts'
 import { SurfaceRenderer } from '../shader-test/renderer.ts'
 import { scoreManifestUrl, type WorkspaceAssets } from './workspaceAssets.ts'
@@ -17,45 +17,51 @@ import type { SolarFocus } from './solarCamera.ts'
 import { SolarScene } from './solarScene.ts'
 import { coordinatesValid, pointKey } from './planetaryPointCache.ts'
 import { createEarthWorkspaceResources, type EarthWorkspaceResources } from './earthWorkspaceResources.ts'
+import type { GeographicRegion } from './geographicRegion.ts'
+import type { ResultsExportSnapshot } from './resultsExport.ts'
+import { usedVariableComparisons, type ResultComparabilityNotice } from './resultComparability.ts'
 import type { PlanetaryCall } from './planetaryShaderAnalysis.ts'
 import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 
 export type Reference = { body: BodyId; latitude: number; longitude: number }
 type Inspection = { latitude: number; longitude: number; score: number | null; elevation: number | null }
-type Job = { source: string }
+type Job = Readonly<{ runId: number; source: string; region: GeographicRegion | null }>
+export type RunStatus = { source: string | null; lastRunId: number }
 /** Ranked regional peaks of the last shown run, with the assembled source that produced them. */
-export type TopSites = { source: string; sites: ScoreSite[] }
+export type TopSites = Job & { sites: ScoreSite[] }
 /** Earth measurements and coverage of the cell containing a coordinate; center is null outside the grid. */
 export type CellReading = { center: { latitude: number; longitude: number } | null; values: EarthCellValues }
 /** How one run of an assembled source ended; every started or resumed run settles exactly once. */
-export type RunSettlement =
-  | { source: string; status: 'ok'; partial: boolean }
-  | {
-      source: string
-      status: 'error'
-      /** shader: WGSL diagnostics; sample: a planetary point could not be resolved; engine: anything else. */
-      failure: 'shader' | 'sample' | 'engine'
-      diagnostics: ScoreShaderError['diagnostics']
-    }
-  | { source: string; status: 'cancelled' }
+export type RunSettlement = Job &
+  (
+    | { status: 'ok'; partial: boolean }
+    | {
+        status: 'error'
+        /** shader: WGSL diagnostics; sample: a planetary point could not be resolved; engine: anything else. */
+        failure: 'shader' | 'sample' | 'engine'
+        diagnostics: ScoreShaderError['diagnostics']
+      }
+    | { status: 'cancelled' }
+  )
 /** The score map shown by this preview, with the assembled source that produced it. */
-export type ShownResult = { source: string; distribution: ScoreDistribution; partial: boolean }
+export type ShownResult = Job & { distribution: ScoreDistribution; partial: boolean }
 type World = ReturnType<EarthWorkspaceResources['acquireWorld']>
 export type Commands = {
   place: (reference: Reference) => void
   pickSourceAt: (clientX: number, clientY: number) => Reference | undefined
+  readPoint: (reference: Reference, signal: AbortSignal) => Promise<SampleResult>
   freezePoint: (reference: Reference, signal: AbortSignal) => Promise<{ code: string; partial: boolean }>
   retry: () => void
   setProjection: (projection: 'globe' | 'plane') => void
   focus: (body: SolarFocus) => void
   focusLocation: (body: 'earth' | 'moon' | 'mars', latitude: number, longitude: number) => void
-  runShader: (source: string) => void
+  runShader: (source: string, region?: GeographicRegion | null) => number | undefined
   /** Returns whether a running or waiting run was cancelled. */
   cancelShader: () => boolean
   topSites: (limit: number) => TopSites | null
   readCellAt: (latitude: number, longitude: number, signal?: AbortSignal) => Promise<CellReading | null>
   /** Source of the run in progress or waiting for WebGPU, if any. */
-  runningSource: () => string | null
+  runStatus: () => RunStatus
   shownResult: () => ShownResult | null
   scoreAt: (latitude: number, longitude: number) => Promise<number | null>
   onRunSettled: (listener: (settlement: RunSettlement) => void) => () => void
@@ -72,8 +78,34 @@ export type WorkspaceState = {
   mapName: string
   shaderActive: boolean
   shaderPartial: boolean
+  planetarySamples?: readonly PlanetaryShaderSample[]
+  lastRunId: number
+  shownRegion: GeographicRegion | null
+  exportSnapshot: ResultsExportSnapshot | null
+  comparability: readonly ResultComparabilityNotice[]
   shaderDiagnostics: ScoreShaderError['diagnostics']
   shaderSource: string | null
+}
+
+export const initialWorkspaceState: WorkspaceState = {
+  busy: false,
+  status: 'Preparing the Earth surface…',
+  error: '',
+  inspection: null,
+  ready: false,
+  frameSource: undefined,
+  planetarySamples: undefined,
+  surfaceFailed: false,
+  worldSettled: false,
+  mapName: '',
+  shaderActive: false,
+  lastRunId: 0,
+  shownRegion: null,
+  exportSnapshot: null,
+  comparability: [],
+  shaderPartial: false,
+  shaderDiagnostics: [],
+  shaderSource: null,
 }
 
 const coordinate = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 })
@@ -108,12 +140,12 @@ export class EarthWorkspaceSession implements Commands {
   private readonly shared: EarthWorkspaceResources
   private renderer?: SurfaceRenderer
   private creating = false
-  private surfaceFailed = false
+  private surfaceError?: Error
   private world?: World
   private current?: { controller: AbortController; job: Job }
   private failed?: Job
   private resume?: Job
-  private shownJob?: Job
+  private lastRunId = 0
   private shown: ShownResult | null = null
   private readonly settleListeners = new Set<(settlement: RunSettlement) => void>()
   private wasRendered = false
@@ -136,6 +168,7 @@ export class EarthWorkspaceSession implements Commands {
   }
 
   start() {
+    this.update(initialWorkspaceState)
     this.canvas.addEventListener('renderstatus', this.rendered)
     this.canvas.addEventListener('computedevicechange', this.deviceChanged)
     void this.startRenderer()
@@ -145,9 +178,7 @@ export class EarthWorkspaceSession implements Commands {
     this.canvas.removeEventListener('renderstatus', this.rendered)
     this.canvas.removeEventListener('computedevicechange', this.deviceChanged)
     this.lifecycle.abort()
-    this.current?.controller.abort()
-    if (this.resume) this.settle({ source: this.resume.source, status: 'cancelled' })
-    this.resume = undefined
+    this.cancelShader()
     this.releaseWorld()
     this.renderer?.destroy()
   }
@@ -311,7 +342,9 @@ export class EarthWorkspaceSession implements Commands {
     if (!this.renderer || this.lifecycle.signal.aborted) return
     const device = this.renderer.computeDevice
     if (!device) {
-      this.resume = this.current?.job ?? this.resume ?? this.shownJob
+      this.resume = this.current?.job ?? this.resume
+      if (!this.resume && this.shown) this.resume = this.newJob(this.shown.source, this.shown.region)
+      this.shown = null
       this.current?.controller.abort()
       this.current = undefined
       this.releaseWorld()
@@ -324,6 +357,12 @@ export class EarthWorkspaceSession implements Commands {
         surfaceFailed: false,
         worldSettled: false,
         mapName: '',
+        shownRegion: null,
+        shaderActive: false,
+        shaderPartial: false,
+        planetarySamples: undefined,
+        comparability: [],
+        lastRunId: this.lastRunId,
         busy: Boolean(this.resume),
         status: 'Recovering the Earth surface…',
         error: '',
@@ -342,7 +381,7 @@ export class EarthWorkspaceSession implements Commands {
   private async startRenderer() {
     if (this.creating) return
     this.creating = true
-    this.surfaceFailed = false
+    this.surfaceError = undefined
     try {
       this.renderer?.destroy()
       this.renderer = undefined
@@ -393,7 +432,8 @@ export class EarthWorkspaceSession implements Commands {
     } catch (error) {
       this.releaseWorld()
       if (!this.lifecycle.signal.aborted) {
-        this.surfaceFailed = true
+        this.surfaceError = new Error(errorMessage(error))
+        this.failWaitingRun(this.surfaceError)
         console.error('Could not initialize WebGPU surface:', error)
         this.reportFailure(errorMessage(error))
         this.update({ busy: false, surfaceFailed: true })
@@ -404,27 +444,25 @@ export class EarthWorkspaceSession implements Commands {
   }
 
   private async run(job: Job) {
-    this.current?.controller.abort()
-    // A waiting run replaced by another one never starts, so it settles here.
-    if (this.resume && this.resume !== job) this.settle({ source: this.resume.source, status: 'cancelled' })
     const controller = new AbortController()
     const { signal } = controller
     const attempt = { controller, job }
     const instance = this.renderer
     const device = instance?.computeDevice
-    this.update({ shaderSource: job.source, shaderDiagnostics: [] })
+    this.update({ shaderSource: job.source, lastRunId: job.runId, shaderDiagnostics: [] })
     if (!instance || !device) {
       this.resume = job
-      if (!this.surfaceFailed) this.update({ busy: true, error: '', status: 'Waiting for WebGPU…' })
+      if (this.surfaceError) this.failWaitingRun(this.surfaceError)
+      else this.update({ busy: true, error: '', status: 'Waiting for WebGPU…' })
       return
     }
     this.resume = undefined
     this.current = attempt
     this.failed = undefined
     this.update({ busy: true, error: '' })
-    const entry = this.prepareWorld(device)
-    let settlement: RunSettlement = { source: job.source, status: 'cancelled' }
+    let settlement: RunSettlement = { ...job, status: 'cancelled' }
     try {
+      const entry = this.prepareWorld(device)
       const calls = (await analyzeShader?.(job.source, signal)) ?? []
       signal.throwIfAborted()
       const points = await this.resolveShaderPoints(calls, signal)
@@ -438,7 +476,7 @@ export class EarthWorkspaceSession implements Commands {
       if (!config) throw new Error('WebGPU is still initializing. Try again shortly.')
       startStartupSpan('first-score', 'prepare')
       this.update({ status: 'Scoring the Earth grid…' })
-      const lease = await entry.acquireScore(job.source, config, signal, points)
+      const lease = await entry.acquireScore(job.source, config, signal, points, job.region)
       if (signal.aborted) {
         lease.release()
         signal.throwIfAborted()
@@ -450,20 +488,40 @@ export class EarthWorkspaceSession implements Commands {
       this.mapStatus()
       endStartupSpan('first-score')
       const partial = Boolean(points?.samples.some(point => point.partial))
-      this.shownJob = job
-      this.shown = { source: job.source, distribution: lease.data.distribution, partial }
-      this.update({ shaderActive: true, shaderPartial: partial, status: '' })
-      settlement = { source: job.source, status: 'ok', partial }
+      this.shown = { ...job, distribution: lease.data.distribution, partial }
+      const dataset = this.assets.scoreDataset
+      const { layout, peaks } = lease.data.computed
+      this.update({
+        shaderActive: true,
+        shaderPartial: partial,
+        shownRegion: job.region,
+        planetarySamples: points?.samples,
+        comparability: usedVariableComparisons(
+          job.source,
+          calls.map(call => call.body),
+        ),
+        status: '',
+        exportSnapshot: dataset ? { ...job, dataset, points, sites: topScoreSites(layout, peaks, peaks.length) } : null,
+      })
+      settlement = { ...job, status: 'ok', partial }
     } catch (error) {
       if (!signal.aborted) settlement = this.reportRunError(job, error)
     } finally {
       if (this.current === attempt) {
         this.current = undefined
         this.update({ busy: false })
+        this.settle(settlement)
       }
       controller.abort()
-      this.settle(settlement)
     }
+  }
+
+  private failWaitingRun(error: Error) {
+    const job = this.resume
+    if (!job) return
+    this.resume = undefined
+    this.failed = job
+    this.settle(this.reportRunError(job, error))
   }
 
   private reportRunError(job: Job, error: unknown): RunSettlement {
@@ -478,14 +536,19 @@ export class EarthWorkspaceSession implements Commands {
     this.update({ shaderDiagnostics: diagnostics, status: '' })
     const failure =
       error instanceof PointFetchError ? 'sample' : error instanceof ScoreShaderError ? 'shader' : 'engine'
-    return { source: job.source, status: 'error', failure, diagnostics }
+    return { ...job, status: 'error', failure, diagnostics }
+  }
+
+  readPoint(reference: Reference, signal: AbortSignal): Promise<SampleResult> {
+    const active = AbortSignal.any([signal, this.lifecycle.signal])
+    return this.shared.readPoint(reference, active).catch(error => {
+      active.throwIfAborted()
+      throw new Error(friendlyApiError(error))
+    })
   }
 
   async freezePoint(reference: Reference, signal: AbortSignal) {
-    const sample = await this.shared.readPoint(reference, signal).catch(error => {
-      signal.throwIfAborted()
-      throw new Error(friendlyApiError(error))
-    })
+    const sample = await this.readPoint(reference, signal)
     signal.throwIfAborted()
     return {
       code: freezePlanetaryShaderPoint({
@@ -520,10 +583,12 @@ export class EarthWorkspaceSession implements Commands {
   }
   topSites(limit: number): TopSites | null {
     const sites = this.renderer?.topScoreSites(limit)
-    return sites && this.shownJob ? { source: this.shownJob.source, sites } : null
+    return sites && this.shown
+      ? { runId: this.shown.runId, source: this.shown.source, region: this.shown.region, sites }
+      : null
   }
-  runningSource() {
-    return this.current?.job.source ?? this.resume?.source ?? null
+  runStatus(): RunStatus {
+    return { source: this.current?.job.source ?? this.resume?.source ?? null, lastRunId: this.lastRunId }
   }
 
   shownResult() {
@@ -543,34 +608,37 @@ export class EarthWorkspaceSession implements Commands {
     const [values] = await earth.readCells([located.address], signal)
     return values ? { center: located.center, values } : null
   }
-  runShader(source: string) {
-    void this.run({ source })
+  private newJob(source: string, region: GeographicRegion | null): Job {
+    return { source, region, runId: ++this.lastRunId }
+  }
+
+  runShader(source: string, region: GeographicRegion | null = null) {
+    this.cancelShader()
+    const job = this.newJob(source, region)
+    void this.run(job)
+    return job.runId
   }
 
   cancelShader() {
-    let cancelled = false
     if (this.failed) {
       this.failed = undefined
       this.update({ error: '' })
     }
-    if (this.resume) {
-      this.settle({ source: this.resume.source, status: 'cancelled' })
-      this.resume = undefined
-      this.update({ busy: false, status: '' })
-      cancelled = true
-    }
-    if (this.current) {
-      this.current.controller.abort()
-      this.current = undefined
-      this.update({ busy: false, status: '' })
-      cancelled = true
-    }
-    return cancelled
+    const job = this.current?.job ?? this.resume
+    if (!job) return false
+    this.current?.controller.abort()
+    this.current = undefined
+    this.resume = undefined
+    this.update({ busy: false, status: '' })
+    this.settle({ ...job, status: 'cancelled' })
+    return true
   }
 
   retry() {
     if (!this.renderer?.computeDevice) {
-      this.resume ??= this.failed ?? this.shownJob
+      this.surfaceError = undefined
+      const previous = this.failed ?? this.shown
+      if (!this.resume && previous) this.runShader(previous.source, previous.region)
       this.wasRendered = false
       this.completedFrame = this.pendingFrame = undefined
       this.update({
@@ -584,7 +652,7 @@ export class EarthWorkspaceSession implements Commands {
       })
       void this.startRenderer()
     } else if (this.failed) {
-      void this.run(this.failed)
+      this.runShader(this.failed.source, this.failed.region)
     } else {
       this.update({ error: '' })
       this.renderer.retrySolarTerrain()

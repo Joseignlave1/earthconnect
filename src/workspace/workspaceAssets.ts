@@ -2,7 +2,10 @@
 // Actual asset URLs, including their content hashes, come from the CDN manifest.
 export const scoreManifestUrl = 'https://workspace.invalid/compute-data/world/manifest.json'
 
+export type ScoreDataset = Readonly<{ manifestSha256: string; manifestUrl: string }>
+
 export type WorkspaceAssets = {
+  readonly scoreDataset?: ScoreDataset
   blob(path: string, signal: AbortSignal): Promise<Blob>
   url(path: string, signal: AbortSignal): Promise<string>
   readAsset(url: string | URL, signal: AbortSignal): Promise<Response>
@@ -12,6 +15,7 @@ export type WorkspaceAssets = {
 export function workspaceAssets(
   get: (path: string, signal: AbortSignal) => Blob | Promise<Blob>,
   resolveDirectUrl?: (path: string, signal: AbortSignal) => Promise<string | undefined>,
+  scoreDataset?: ScoreDataset,
 ): WorkspaceAssets {
   const objectUrls = new Map<string, string>()
   const directUrls = new Map<string, string>()
@@ -22,6 +26,7 @@ export function workspaceAssets(
     return result
   }
   return {
+    scoreDataset,
     blob,
     async url(path, signal) {
       const cached = directUrls.get(path) ?? objectUrls.get(path)

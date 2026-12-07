@@ -214,6 +214,20 @@ test('a saved layout whose preview file was deleted falls back to prewarming the
   withStorage(noPreview, () => {
     assert.equal(initialPreviewFileId([{ id: 'score' }, { id: 'hello-world' }], 'hello-world'), undefined)
   })
+
+  const hiddenBehindReference = {
+    layout: { orientation: 0, groups: [{ size: 0.4 }, { size: 0.6 }] },
+    groups: [
+      { tabs: ['score'], active: 'score' },
+      { tabs: [{ previewFileId: 'score' }, { dataReference: true }], active: { dataReference: true } },
+    ],
+    activeGroup: 1,
+  }
+  withStorage(hiddenBehindReference, () => {
+    const loaded = loadSavedEditorLayout('score')
+    assert.deepEqual(loaded?.snapshot.groups, hiddenBehindReference.groups)
+    assert.equal(initialPreviewFileId([{ id: 'score' }], 'score'), undefined)
+  })
 })
 
 test('a saved layout with an unknown tab shape is ignored', () => {

@@ -146,6 +146,31 @@ test('parking interrupts an active score and preserves a completed score', () =>
   assert.deepEqual(preview('source', undefined, true, false), {})
 })
 
+test('applying, changing and clearing a region reruns only its preview', () => {
+  const first = createShaderPreviewQueue()
+  const second = createShaderPreviewQueue()
+  const source = 'fn score(cell: EarthCell) -> f32 { return 1.0; }'
+  const region = { south: -20, north: 20, west: 160, east: -160 }
+  assert.deepEqual(first(source, undefined, true, false), { source })
+  assert.deepEqual(second(source, undefined, true, false), { source })
+  assert.deepEqual(first(source, undefined, true, false, region), { source })
+  assert.deepEqual(first(source, undefined, true, true, { ...region }), {})
+  assert.deepEqual(second(source, undefined, true, false), {})
+  assert.deepEqual(first(source, undefined, true, true, { ...region, south: -30 }), { source })
+  assert.deepEqual(first(source, undefined, true, true, null), { source })
+  assert.deepEqual(first(source, undefined, true, false), {})
+})
+
+test('a hidden preview resumes with its latest requested region', () => {
+  const preview = createShaderPreviewQueue()
+  const region = { south: -20, north: 20, west: 160, east: -160 }
+  assert.deepEqual(preview('source', undefined, true, false, region), { source: 'source' })
+  assert.deepEqual(preview('source', undefined, false, true, region), { cancel: true })
+  assert.deepEqual(preview('source', undefined, false, false, null), { cancel: false })
+  assert.deepEqual(preview('source', undefined, true, false, null), { source: 'source' })
+  assert.deepEqual(preview('source', undefined, true, false, null), {})
+})
+
 test('a preview and its helper reuse the same assembled module for a snapshot', () => {
   const files = [
     { id: 'score', name: 'score.wgsl', source: 'query' },
@@ -217,4 +242,147 @@ test('repeat planetary analyses reuse cached analyzer syntax trees by source', a
   await server.syntaxTreeFor('moon_point(0, 0)')
   const requests = messages.slice(first).filter(message => message.method === 'wgsl-analyzer/viewSyntaxTree')
   assert.equal(requests.length, 2)
+})
+
+test('session publication, retries and device recovery preserve exact run provenance', async t => {
+  // Substitute the browser renderer and analyzer at the module boundary. The session,
+  // score publication and cancellation paths run normally with a controllable GPU lease.
+  const { transpileModule, ScriptTarget, ModuleKind } = await import('typescript')
+  const sessionUrl = new URL('../src/workspace/earthWorkspaceSession.ts', import.meta.url).href
+  const stubs = new Map([
+    ['../shader-test/renderer.ts', 'export const SurfaceRenderer = {create: async canvas => canvas.surface}'],
+    ['./solarScene.ts', 'export const SolarScene = {}'],
+    [
+      './earthWorkspaceResources.ts',
+      'export function createEarthWorkspaceResources() { throw Error("missing test resources") }',
+    ],
+    [
+      './planetaryShaderAnalysis.ts',
+      `export class PlanetaryAnalysisError extends Error {}
+      export const analyzePlanetaryShader = () => [{body:'moon', latitude:1, longitude:2, line:1, column:1, length:0, offset:0, endOffset:0}]`,
+    ],
+  ])
+  const browserModules = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const source = context.parentURL === sessionUrl && stubs.get(specifier)
+      return source
+        ? { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+        : nextResolve(specifier, context)
+    },
+    load(url, context, nextLoad) {
+      if (url !== sessionUrl) return nextLoad(url, context)
+      return {
+        format: 'module',
+        source:
+          'import.meta.env = {};\n' +
+          transpileModule(readFileSync(new URL(url), 'utf8'), {
+            compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ESNext },
+          }).outputText,
+        shortCircuit: true,
+      }
+    },
+  })
+  t.after(() => browserModules.deregister())
+  const { EarthWorkspaceSession } = await import('../src/workspace/earthWorkspaceSession.ts')
+  const surface = {
+    computeDevice: {} as object | null,
+    scoreBankConfig: {},
+    setProjection() {},
+    focusSolarBody() {},
+    setSharedComputedScores() {},
+    topScoreSites() {
+      return []
+    },
+    destroy() {},
+  }
+  const canvas = Object.assign(new EventTarget(), { surface, dataset: {} })
+  const state: Partial<import('../src/workspace/earthWorkspaceSession.ts').WorkspaceState> = {}
+  let fail = false
+  const receivedRegions: unknown[] = []
+  const data = { computed: { layout: {}, peaks: [] }, distribution: {} }
+  let nextLease = Promise.resolve({ data, release() {} })
+  const resources = {
+    acquireWorld: (device: object) => ({
+      device,
+      release() {},
+      loading: Promise.resolve({}),
+      acquireScore(source: string, config: unknown, signal: AbortSignal, points: unknown, region: unknown) {
+        receivedRegions.push(region)
+        if (fail) throw new Error('Failed rerun')
+        return nextLease
+      },
+    }),
+    readPoint: async () => ({ measurements: [], partial: true, cached: false }),
+  }
+  const session = new EarthWorkspaceSession(
+    canvas as never,
+    { scoreDataset: {} } as never,
+    resources as never,
+    { latitude: 0, longitude: 0 },
+    changes => Object.assign(state, changes),
+    () => {},
+  )
+  t.after(() => session.dispose())
+  const settlements: import('../src/workspace/earthWorkspaceSession.ts').RunSettlement[] = []
+  session.onRunSettled(result => settlements.push(result))
+  session.start()
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const source = 'fn score(c: EarthCell) -> f32 {return 1.0;}'
+  const region = { south: -30, north: 30, west: 160, east: -160 }
+  const first = session.runShader(source)
+  const second = session.runShader(source, region)
+  assert.equal(second, first + 1)
+  await tick()
+  assert.deepEqual(
+    settlements.map(({ runId, status }) => [runId, status]),
+    [
+      [first, 'cancelled'],
+      [second, 'ok'],
+    ],
+  )
+  assert.equal(state.lastRunId, second)
+  assert.deepEqual(state.shownRegion, region)
+  assert.deepEqual(state.planetarySamples, [
+    { body: 'moon', latitude: 1, longitude: 2, measurements: [], partial: true },
+  ])
+  assert.equal(session.shownResult()?.runId, second)
+  assert.equal(session.topSites(3)?.runId, second)
+  assert.deepEqual(receivedRegions, [region])
+  fail = true
+  const failed = session.runShader(source, region)
+  await tick()
+  assert.equal(state.lastRunId, failed)
+  assert.equal(settlements.at(-1)?.status, 'error')
+  assert.equal(state.exportSnapshot?.runId, second)
+  assert.deepEqual(state.exportSnapshot?.region, region)
+  fail = false
+  const pending = Promise.withResolvers<Awaited<typeof nextLease>>()
+  nextLease = pending.promise
+  const recovering = session.runShader(source, region)
+  await tick()
+  surface.computeDevice = null
+  canvas.dispatchEvent(new Event('computedevicechange'))
+  assert.equal(state.shaderActive, false)
+  assert.equal(state.shaderPartial, false)
+  assert.equal(state.shownRegion, null)
+  assert.equal(state.planetarySamples, undefined)
+  assert.equal(session.shownResult(), null)
+  assert.equal(session.topSites(1), null)
+  nextLease = Promise.resolve({ data, release() {} })
+  surface.computeDevice = {}
+  canvas.dispatchEvent(new Event('computedevicechange'))
+  let released = 0
+  pending.resolve({
+    data,
+    release() {
+      released++
+    },
+  })
+  await tick()
+  assert.equal(released, 1)
+  assert.equal(state.exportSnapshot?.runId, recovering)
+  assert.deepEqual(
+    settlements.filter(result => result.runId === recovering).map(result => result.status),
+    ['ok'],
+  )
 })

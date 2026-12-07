@@ -24,6 +24,7 @@ import getThemeServiceOverride from '@codingame/monaco-vscode-theme-service-over
 import getViewsServiceOverride from '@codingame/monaco-vscode-views-service-override'
 import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker.js?worker'
 import { registerAssistantChatPane } from './assistantChatEditor'
+import { registerDataReferencePane } from './dataReferenceEditor'
 import { registerShaderPreviewPane } from './shaderPreviewEditor'
 import { registerWgslTheme, wgslThemeName } from './wgslTheme'
 
@@ -51,6 +52,7 @@ export function initializeWorkbench() {
   configureEditorMenus()
   registerShaderPreviewPane()
   registerAssistantChatPane()
+  registerDataReferencePane()
   const themeReady = registerWgslTheme()
   window.MonacoEnvironment = {
     getWorker: (_moduleId, label) => (label === 'TextMateWorker' ? new TextMateWorker() : new EditorWorker()),

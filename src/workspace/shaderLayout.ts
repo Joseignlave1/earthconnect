@@ -2,7 +2,8 @@ export const EDITOR_LAYOUT_KEY = 'earth-connect-wgsl-editor-layout'
 
 export type PreviewLayoutTab = { previewFileId: string }
 export type AssistantLayoutTab = { assistant: true }
-export type LayoutTab = string | PreviewLayoutTab | AssistantLayoutTab
+export type DataReferenceLayoutTab = { dataReference: true }
+export type LayoutTab = string | PreviewLayoutTab | AssistantLayoutTab | DataReferenceLayoutTab
 
 export type SavedGroupLayout = {
   orientation: 0 | 1
@@ -25,11 +26,17 @@ export function isAssistantTab(tab: LayoutTab | undefined): tab is AssistantLayo
   return typeof tab === 'object' && 'assistant' in tab
 }
 
+export function isDataReferenceTab(tab: LayoutTab | undefined): tab is DataReferenceLayoutTab {
+  return typeof tab === 'object' && 'dataReference' in tab
+}
+
 function isLayoutTab(tab: unknown): tab is LayoutTab {
   if (typeof tab === 'string') return true
   if (typeof tab !== 'object' || tab === null) return false
   return (
-    ('previewFileId' in tab && typeof tab.previewFileId === 'string') || ('assistant' in tab && tab.assistant === true)
+    ('previewFileId' in tab && typeof tab.previewFileId === 'string') ||
+    ('assistant' in tab && tab.assistant === true) ||
+    ('dataReference' in tab && tab.dataReference === true)
   )
 }
 
@@ -100,13 +107,18 @@ export function initialPreviewFileId(files: readonly { id: string }[], activeFil
   const fallback = valid.has(activeFileId) ? activeFileId : undefined
   const saved = loadSavedEditorLayout(activeFileId)
   if (!saved || saved.addPreview) return fallback
-  let hadPreview = false
+  let hadValidPreview = false
+  let hadDeletedPreview = false
   for (const group of saved.snapshot.groups) {
-    if (group.tabs.some(isPreviewTab)) hadPreview = true
+    for (const tab of group.tabs) {
+      if (!isPreviewTab(tab)) continue
+      if (valid.has(tab.previewFileId)) hadValidPreview = true
+      else hadDeletedPreview = true
+    }
     if (isPreviewTab(group.active) && valid.has(group.active.previewFileId)) {
       return group.active.previewFileId
     }
   }
-  // If the saved layout had previews for deleted files, prewarm the fallback preview; if it had none, respect that.
-  return hadPreview ? fallback : undefined
+  // Prewarm the fallback only when every saved preview targeted a deleted file; keep hidden valid previews parked.
+  return !hadValidPreview && hadDeletedPreview ? fallback : undefined
 }

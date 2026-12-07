@@ -35,6 +35,7 @@ import { SkyScene, type SceneRun } from './sharedSkyScene.tsx'
 import type { PreviewControl } from './assistantToolHost.ts'
 import { AssistantChat } from '../assistant/chat/AssistantChat.tsx'
 import { connectAssistantChat } from '../assistant/chat/connect.ts'
+import DataReferenceTab from './DataReferenceTab.tsx'
 import { useAssistantToolHost } from './useAssistantToolHost.ts'
 import './SharedSkyWorkspace.css'
 
@@ -520,6 +521,7 @@ export default function SharedSkyWorkspace({
 }: WorkspaceProps) {
   const [workbenchFailed, setWorkbenchFailed] = useState(false)
   const [assistantHost, setAssistantHost] = useState<HTMLElement>()
+  const [dataReferenceHost, setDataReferenceHost] = useState<HTMLElement>()
   const projectFiles = useShaderProjectFiles(initialProject, onProjectChange)
   const { project, shaderFiles, publishProject } = projectFiles
   const programFor = useMemo(() => shaderModulePrograms(shaderFiles), [shaderFiles])
@@ -608,6 +610,7 @@ export default function SharedSkyWorkspace({
         onInserted={previews.clearInsertion}
         onWorkbench={assistant.onWorkbench}
         onAssistantHost={setAssistantHost}
+        onDataReferenceHost={setDataReferenceHost}
       />
       {workbenchFailed
         ? renderPreview(activeFile)
@@ -615,6 +618,9 @@ export default function SharedSkyWorkspace({
             previewHosts.startedPreviews.has(fileId) ? createPortal(renderPreview(fileId), host, fileId) : null,
           )}
       {assistantHost && !workbenchFailed ? createPortal(<AssistantChat />, assistantHost) : null}
+      {dataReferenceHost && !workbenchFailed
+        ? createPortal(<DataReferenceTab assets={assets} />, dataReferenceHost)
+        : null}
     </main>
   )
 }

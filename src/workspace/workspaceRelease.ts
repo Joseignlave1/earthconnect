@@ -239,6 +239,7 @@ async function validateScoreManifest(blob: Blob, worldFiles: ReadonlyMap<string,
 function releaseSource(release: Release, lifetime: AbortSignal) {
   const slots = new Map<string, { blob?: Blob; pending?: Promise<Blob>; resolve?: (blob: Blob) => void }>()
   const worldFiles = worldChunkIndex(release)
+  const score = release.files[scorePath]
   for (const [path, asset] of Object.entries(release.files)) {
     if (!isSupportedAssetPath(path)) continue
     let resolve!: (blob: Blob) => void
@@ -285,6 +286,7 @@ function releaseSource(release: Release, lifetime: AbortSignal) {
     localDevUrlCache
       ? (path, signal) => resolveLocalDevTextureUrl(path, AbortSignal.any([signal, lifetime]))
       : undefined,
+    { manifestSha256: score.sha256, manifestUrl: new URL(score.key, manifestUrl).href },
   )
   lifetime.addEventListener(
     'abort',

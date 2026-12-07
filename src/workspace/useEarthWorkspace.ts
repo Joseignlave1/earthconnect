@@ -2,22 +2,8 @@ import { useCallback, useEffect, useEffectEvent, useRef, useState, type RefObjec
 import type { BodyId } from '../explorerData.ts'
 import type { WorkspaceAssets } from './workspaceAssets.ts'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources.ts'
-import { EarthWorkspaceSession, type Commands, type Reference, type WorkspaceState } from './earthWorkspaceSession.ts'
+import { EarthWorkspaceSession, initialWorkspaceState, type Commands, type Reference } from './earthWorkspaceSession.ts'
 
-const initial: WorkspaceState = {
-  busy: false,
-  status: 'Preparing the Earth surface…',
-  error: '',
-  inspection: null,
-  ready: false,
-  surfaceFailed: false,
-  worldSettled: false,
-  mapName: '',
-  shaderActive: false,
-  shaderPartial: false,
-  shaderDiagnostics: [],
-  shaderSource: null,
-}
 const defaultInitialView = { latitude: 36, longitude: 95 }
 
 export function useEarthWorkspace(
@@ -27,13 +13,18 @@ export function useEarthWorkspace(
   resources?: EarthWorkspaceResources,
   initialView = defaultInitialView,
 ) {
-  const [state, setState] = useState(initial)
+  const [state, setState] = useState(initialWorkspaceState)
   const commands = useRef<Commands>(null)
   const place = useCallback<Commands['place']>(reference => commands.current?.place(reference), [])
   const pickSourceAt = useCallback<Commands['pickSourceAt']>((...args) => commands.current?.pickSourceAt(...args), [])
   const freezePoint = useCallback<Commands['freezePoint']>(
     (...args) =>
       commands.current?.freezePoint(...args) ?? Promise.reject(new Error('The point sampler is still starting.')),
+    [],
+  )
+  const readPoint = useCallback<Commands['readPoint']>(
+    (...args) =>
+      commands.current?.readPoint(...args) ?? Promise.reject(new Error('The point sampler is still starting.')),
     [],
   )
   const retry = useCallback(() => commands.current?.retry(), [])
@@ -46,7 +37,10 @@ export function useEarthWorkspace(
     (body, latitude, longitude) => commands.current?.focusLocation(body, latitude, longitude),
     [],
   )
-  const runShader = useCallback<Commands['runShader']>(source => commands.current?.runShader(source), [])
+  const runShader = useCallback<Commands['runShader']>(
+    (source, region = null) => commands.current?.runShader(source, region),
+    [],
+  )
   const cancelShader = useCallback(() => commands.current?.cancelShader() ?? false, [])
   const topSites = useCallback<Commands['topSites']>(limit => commands.current?.topSites(limit) ?? null, [])
   const readCellAt = useCallback<Commands['readCellAt']>(
@@ -54,7 +48,8 @@ export function useEarthWorkspace(
       commands.current?.readCellAt(...args) ?? Promise.reject(new Error('The Earth workspace is still starting.')),
     [],
   )
-  const runningSource = useCallback(() => commands.current?.runningSource() ?? null, [])
+  const runStatus = useCallback(() => commands.current?.runStatus() ?? { source: null, lastRunId: 0 }, [])
+  const runningSource = useCallback(() => runStatus().source, [runStatus])
   const shownResult = useCallback(() => commands.current?.shownResult() ?? null, [])
   const scoreAt = useCallback<Commands['scoreAt']>(
     (...args) => commands.current?.scoreAt(...args) ?? Promise.resolve(null),
@@ -101,6 +96,7 @@ export function useEarthWorkspace(
     place,
     pickSourceAt,
     freezePoint,
+    readPoint,
     retry,
     setProjection,
     focus,
@@ -109,6 +105,7 @@ export function useEarthWorkspace(
     cancelShader,
     topSites,
     readCellAt,
+    runStatus,
     runningSource,
     shownResult,
     scoreAt,
