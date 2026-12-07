@@ -25,6 +25,8 @@ import {
   type ShaderPreviewRun,
 } from './shaderProject'
 import { useEarthWorkspace } from './useEarthWorkspace'
+import { GeographicRegionControl } from './GeographicRegionControl.tsx'
+import { sameGeographicRegion, type GeographicRegion } from './geographicRegion.ts'
 
 type World = 'earth' | BodyId
 type Projection = 'globe' | 'plane'
@@ -301,6 +303,7 @@ function useSceneShader(
   engine: SceneEngine,
   { assembled, visible = true, run, onReady, onDiagnostics, fileId }: SkySceneProps,
   canvas: RefObject<HTMLCanvasElement | null>,
+  region: GeographicRegion | null,
 ) {
   const [previewQueue] = useState(createShaderPreviewQueue)
   const diagnostics = engine.shaderDiagnostics
@@ -328,9 +331,9 @@ function useSceneShader(
   const sourceCode = assembled.source
   const updatePreview = useEffectEvent(() => {
     const parked = canvas.current?.closest('[hidden], [aria-hidden="true"]')
-    const next = previewQueue(sourceCode, run, visible && !parked, engine.busy)
+    const next = previewQueue(sourceCode, run, visible && !parked, engine.busy, region)
     if (next.cancel) cancelShader()
-    if (next.source !== undefined) runShader(next.source)
+    if (next.source !== undefined) runShader(next.source, region)
   })
   useEffect(() => {
     // Let the renderer's mount effects settle before claiming the revision.
@@ -341,7 +344,7 @@ function useSceneShader(
     return () => {
       current = false
     }
-  }, [sourceCode, run, visible])
+  }, [sourceCode, run, visible, region])
 
   return failed || undefined
 }
@@ -420,13 +423,17 @@ function SceneEarthTools({
   projection,
   project,
   engine,
+  regionControl,
+  hidden,
 }: {
   projection: Projection
   project: (projection: Projection) => void
   engine: SceneEngine
+  regionControl: ReactNode
+  hidden: boolean
 }) {
   return (
-    <div className="sky-earth-tools">
+    <div className="sky-earth-tools" hidden={hidden}>
       <div className="sky-projection sky-glass" role="group" aria-label="Earth projection">
         <button type="button" aria-pressed={projection === 'globe'} onClick={() => project('globe')}>
           Globe
@@ -435,6 +442,7 @@ function SceneEarthTools({
           Flat map
         </button>
       </div>
+      {regionControl}
       {engine.mapName && (
         <aside
           className="sky-legend sky-glass"
@@ -484,6 +492,7 @@ function SceneInspection({
 
 function ScenePreviewFooter({
   pointPicker,
+  regionControl,
   earth,
   engine,
   projection,
@@ -491,6 +500,7 @@ function ScenePreviewFooter({
   status: { progress, partial, shaderError, error, retry },
 }: {
   pointPicker: ReactNode
+  regionControl: ReactNode
   earth: boolean
   engine: SceneEngine
   projection: Projection
@@ -511,6 +521,7 @@ function ScenePreviewFooter({
           {projection === 'globe' ? 'Globe' : 'Flat map'}
         </button>
       )}
+      {regionControl}
       {showEarthTools && engine.mapName && (
         <div className="sky-preview-legend">
           <span>{engine.shaderActive ? 'Relative score' : 'Relative similarity'}</span>
@@ -548,6 +559,20 @@ function ScenePreviewFooter({
   )
 }
 
+function useSceneRegion(engine: SceneEngine, fileId: string | undefined, earth: boolean) {
+  const [region, setRegion] = useState<GeographicRegion | null>(null)
+  const control = fileId !== undefined && (
+    <GeographicRegionControl
+      region={region}
+      shownRegion={engine.shownRegion}
+      busy={engine.busy}
+      visible={earth && engine.ready}
+      onChange={next => setRegion(previous => (sameGeographicRegion(previous, next) ? previous : next))}
+    />
+  )
+  return { region, regionControl: control }
+}
+
 export function SkyScene(props: SkySceneProps) {
   const { assets, resources, fileId, onInsert, footer, initialView, onControl } = props
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -555,8 +580,10 @@ export function SkyScene(props: SkySceneProps) {
   const [body, setBody] = useState<World>('earth')
   const [projection, setProjection] = useState<Projection>('globe')
   const [points, setPoints] = useState<Partial<Record<BodyId, Point>>>({})
+  const earth = body === 'earth'
   const engine = useEarthWorkspace(canvas, assets, pickPoint, resources, initialView)
-  const failed = useSceneShader(engine, props, canvas)
+  const { region, regionControl } = useSceneRegion(engine, fileId, earth)
+  const failed = useSceneShader(engine, props, canvas, region)
 
   function project(next: Projection) {
     setProjection(next)
@@ -598,9 +625,9 @@ export function SkyScene(props: SkySceneProps) {
     setPointActions({ x: event.clientX, y: event.clientY, trigger: event.currentTarget })
   }
 
-  const earth = body === 'earth'
   const source = earth ? null : body
   const showStandaloneEarth = !footer && earth
+  const earthTools = { projection, project, engine, regionControl }
   const status = sceneStatus(earth, engine, failed?.message)
   const point = source ? points[source] : undefined
   const pointPicker = source && (
@@ -635,25 +662,14 @@ export function SkyScene(props: SkySceneProps) {
           <WorldNavigation body={body} focus={focus} />
           {!footer && <SceneMapStatus {...status} />}
         </div>
-        {showStandaloneEarth && engine.ready && (
-          <SceneEarthTools projection={projection} project={project} engine={engine} />
-        )}
+        {!footer && <SceneEarthTools {...earthTools} hidden={!showStandaloneEarth || !engine.ready} />}
         {showStandaloneEarth && engine.inspection && (
           <SceneInspection inspection={engine.inspection} shaderActive={engine.shaderActive} />
         )}
         {!footer && source && <div className="sky-standalone-point-picker">{pointPicker}</div>}
       </div>
 
-      {footer && (
-        <ScenePreviewFooter
-          pointPicker={pointPicker}
-          earth={earth}
-          engine={engine}
-          projection={projection}
-          project={project}
-          status={status}
-        />
-      )}
+      {footer && <ScenePreviewFooter {...earthTools} pointPicker={pointPicker} earth={earth} status={status} />}
     </div>
   )
 }

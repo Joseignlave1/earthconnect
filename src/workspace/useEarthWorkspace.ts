@@ -17,6 +17,7 @@ const initial: WorkspaceState = {
   shaderPartial: false,
   shaderDiagnostics: [],
   shaderSource: null,
+  shownRegion: null,
 }
 const defaultInitialView = { latitude: 36, longitude: 95 }
 
@@ -46,7 +47,7 @@ export function useEarthWorkspace(
     (body, latitude, longitude) => commands.current?.focusLocation(body, latitude, longitude),
     [],
   )
-  const runShader = useCallback<Commands['runShader']>(source => commands.current?.runShader(source), [])
+  const runShader = useCallback<Commands['runShader']>((...args) => commands.current?.runShader(...args), [])
   const cancelShader = useCallback(() => commands.current?.cancelShader() ?? false, [])
   const topSites = useCallback<Commands['topSites']>(limit => commands.current?.topSites(limit) ?? null, [])
   const readCellAt = useCallback<Commands['readCellAt']>(

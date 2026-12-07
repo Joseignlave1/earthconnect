@@ -41,6 +41,10 @@
   grid-template-columns: clamp(220px, 43vw, 680px) minmax(0, 1fr);
 }
 
+[data-workbench-failed] .sky-map {
+  container-type: inline-size;
+}
+
 .sky-workbench {
   --editor-bg: #000000;
   --editor-popup: #161616;
@@ -221,6 +225,9 @@
   display: grid;
   gap: 8px;
 }
+.sky-earth-tools[hidden] {
+  display: none;
+}
 .sky-legend {
   display: grid;
   gap: 6px;
@@ -315,6 +322,7 @@
 }
 
 .sky-preview-footer {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -348,6 +356,124 @@
 .shared-sky .sky-map .sky-preview-footer button:focus-visible {
   outline-color: var(--vscode-focusBorder, #58a6ff);
   outline-offset: 0;
+}
+
+.sky-region:not([hidden]) {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.sky-region-form {
+  position: absolute;
+  z-index: 3;
+  inset-inline-start: 0;
+  bottom: calc(100% + 5px);
+  box-sizing: border-box;
+  inline-size: min(272px, calc(100cqw - var(--sky-edge) - 8px));
+  padding: clamp(8px, 5cqw, 16px);
+  border-color: var(--vscode-editorWidget-border, var(--sky-border));
+  color: var(--vscode-editor-foreground, var(--sky-bright));
+  background: var(--vscode-editorWidget-background, #211829);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.sky-preview-footer .sky-region:not([hidden]) {
+  position: static;
+}
+
+.sky-preview-footer .sky-region-form {
+  inset-inline-start: 7px;
+  inline-size: min(272px, calc(100% - 14px));
+  max-block-size: calc(100cqh - 100% - 12px);
+  overflow: auto;
+}
+
+.sky-region-form fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.sky-region-form legend {
+  max-inline-size: 100%;
+  padding: 0;
+  margin-bottom: 10px;
+  font-weight: 600;
+}
+
+.sky-region-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px clamp(8px, 5cqw, 14px);
+}
+
+.sky-region-fields label {
+  display: grid;
+  min-inline-size: 0;
+  gap: 4px;
+}
+
+.sky-region-fields input {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  padding: 5px 7px;
+  border: 1px solid var(--vscode-input-border, var(--sky-border));
+  border-radius: 3px;
+  background: var(--vscode-input-background, #150f1e);
+  color: inherit;
+  font: inherit;
+}
+
+.sky-region-form p {
+  margin: 10px 0 0;
+}
+
+.sky-region-form .sky-region-error {
+  color: var(--vscode-errorForeground, #ffcee0);
+}
+
+.sky-region-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.shared-sky .sky-map .sky-region-actions button {
+  min-height: 28px;
+  max-inline-size: 100%;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  color: var(--vscode-button-secondaryForeground, #fff);
+  white-space: normal;
+}
+
+.shared-sky .sky-map .sky-region-actions button:hover:enabled {
+  background: var(--vscode-button-secondaryHoverBackground, #45494e);
+}
+
+.shared-sky .sky-map .sky-region-actions button[type="submit"] {
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff);
+  font-weight: 600;
+}
+
+.shared-sky .sky-map .sky-region-actions button[type="submit"]:hover {
+  background: var(--vscode-button-hoverBackground, #1177bb);
+}
+
+.sky-region-status {
+  color: var(--vscode-descriptionForeground, var(--sky-muted));
+  font-size: 12px;
 }
 
 .sky-preview-legend,

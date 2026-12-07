@@ -19,10 +19,11 @@ import { coordinatesValid, pointKey } from './planetaryPointCache.ts'
 import { createEarthWorkspaceResources, type EarthWorkspaceResources } from './earthWorkspaceResources.ts'
 import type { PlanetaryCall } from './planetaryShaderAnalysis.ts'
 import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
+import { composeGeographicShader, type GeographicRegion } from './geographicRegion.ts'
 
 export type Reference = { body: BodyId; latitude: number; longitude: number }
 type Inspection = { latitude: number; longitude: number; score: number | null; elevation: number | null }
-type Job = { source: string }
+type Job = { source: string; region: GeographicRegion | null }
 /** Ranked regional peaks of the last shown run, with the assembled source that produced them. */
 export type TopSites = { source: string; sites: ScoreSite[] }
 /** Earth measurements and coverage of the cell containing a coordinate; center is null outside the grid. */
@@ -49,7 +50,7 @@ export type Commands = {
   setProjection: (projection: 'globe' | 'plane') => void
   focus: (body: SolarFocus) => void
   focusLocation: (body: 'earth' | 'moon' | 'mars', latitude: number, longitude: number) => void
-  runShader: (source: string) => void
+  runShader: (source: string, region: GeographicRegion | null) => void
   /** Returns whether a running or waiting run was cancelled. */
   cancelShader: () => boolean
   topSites: (limit: number) => TopSites | null
@@ -74,6 +75,7 @@ export type WorkspaceState = {
   shaderPartial: boolean
   shaderDiagnostics: ScoreShaderError['diagnostics']
   shaderSource: string | null
+  shownRegion: GeographicRegion | null
 }
 
 const coordinate = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 })
@@ -426,6 +428,7 @@ export class EarthWorkspaceSession implements Commands {
     let settlement: RunSettlement = { source: job.source, status: 'cancelled' }
     try {
       const calls = (await analyzeShader?.(job.source, signal)) ?? []
+      const shader = composeGeographicShader(job.source, job.region)
       signal.throwIfAborted()
       const points = await this.resolveShaderPoints(calls, signal)
       signal.throwIfAborted()
@@ -438,7 +441,17 @@ export class EarthWorkspaceSession implements Commands {
       if (!config) throw new Error('WebGPU is still initializing. Try again shortly.')
       startStartupSpan('first-score', 'prepare')
       this.update({ status: 'Scoring the Earth grid…' })
-      const lease = await entry.acquireScore(job.source, config, signal, points)
+      const lease = await entry.acquireScore(shader.source, config, signal, points).catch(error => {
+        const wrapper = shader.wrapper
+        if (!wrapper || !(error instanceof ScoreShaderError)) throw error
+        throw new ScoreShaderError(
+          error.diagnostics.map(diagnostic => ({
+            ...diagnostic,
+            ...(diagnostic.line > wrapper.sourceLines && wrapper.originalScore),
+            message: diagnostic.message.replaceAll(wrapper.alias, 'score'),
+          })),
+        )
+      })
       if (signal.aborted) {
         lease.release()
         signal.throwIfAborted()
@@ -452,7 +465,7 @@ export class EarthWorkspaceSession implements Commands {
       const partial = Boolean(points?.samples.some(point => point.partial))
       this.shownJob = job
       this.shown = { source: job.source, distribution: lease.data.distribution, partial }
-      this.update({ shaderActive: true, shaderPartial: partial, status: '' })
+      this.update({ shaderActive: true, shaderPartial: partial, shownRegion: job.region, status: '' })
       settlement = { source: job.source, status: 'ok', partial }
     } catch (error) {
       if (!signal.aborted) settlement = this.reportRunError(job, error)
@@ -543,8 +556,8 @@ export class EarthWorkspaceSession implements Commands {
     const [values] = await earth.readCells([located.address], signal)
     return values ? { center: located.center, values } : null
   }
-  runShader(source: string) {
-    void this.run({ source })
+  runShader(source: string, region: GeographicRegion | null) {
+    void this.run({ source, region })
   }
 
   cancelShader() {

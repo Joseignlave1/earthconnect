@@ -146,6 +146,31 @@ test('parking interrupts an active score and preserves a completed score', () =>
   assert.deepEqual(preview('source', undefined, true, false), {})
 })
 
+test('applying, changing and clearing a region reruns only its preview', () => {
+  const first = createShaderPreviewQueue()
+  const second = createShaderPreviewQueue()
+  const source = 'fn score(cell: EarthCell) -> f32 { return 1.0; }'
+  const region = { south: -20, north: 20, west: 160, east: -160 }
+  assert.deepEqual(first(source, undefined, true, false), { source })
+  assert.deepEqual(second(source, undefined, true, false), { source })
+  assert.deepEqual(first(source, undefined, true, false, region), { source })
+  assert.deepEqual(first(source, undefined, true, true, { ...region }), {})
+  assert.deepEqual(second(source, undefined, true, false), {})
+  assert.deepEqual(first(source, undefined, true, true, { ...region, south: -30 }), { source })
+  assert.deepEqual(first(source, undefined, true, true, null), { source })
+  assert.deepEqual(first(source, undefined, true, false), {})
+})
+
+test('a hidden preview resumes with its latest requested region', () => {
+  const preview = createShaderPreviewQueue()
+  const region = { south: -20, north: 20, west: 160, east: -160 }
+  assert.deepEqual(preview('source', undefined, true, false, region), { source: 'source' })
+  assert.deepEqual(preview('source', undefined, false, true, region), { cancel: true })
+  assert.deepEqual(preview('source', undefined, false, false, null), { cancel: false })
+  assert.deepEqual(preview('source', undefined, true, false, null), { source: 'source' })
+  assert.deepEqual(preview('source', undefined, true, false, null), {})
+})
+
 test('a preview and its helper reuse the same assembled module for a snapshot', () => {
   const files = [
     { id: 'score', name: 'score.wgsl', source: 'query' },

@@ -2,11 +2,13 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { zstdDecompressSync } from 'node:zlib'
 import { buildEarthQuery, freezePlanetaryShaderPoint, type PlanetaryShaderSample } from '../../src/earth-score/index.ts'
 import {
   lowerPlanetaryCalls,
   packPlanetaryShaderPoints,
+  PLANET_NO_DATA,
   planetShaderBytes,
 } from '../../src/earth-score/planetShaderSchema.ts'
 import {
@@ -19,7 +21,8 @@ import {
 import { createLayout, createScoreGeometry, GRID_WIDTH } from '../../src/earth-score/layout.ts'
 import { parseManifest } from '../../src/earth-score/manifest.ts'
 import { createQueryShaderSource, resolveEarthQuery, type EarthQueryCriterion } from '../../src/earth-score/query.ts'
-import { createLookup } from '../../src/earth-score/scoring.ts'
+import { createLookup, SCORE_MISSING } from '../../src/earth-score/scoring.ts'
+import { composeGeographicShader, parseGeographicRegion } from '../../src/workspace/geographicRegion.ts'
 
 const world = new URL('../../compute-data/world/', import.meta.url)
 const data = JSON.parse(await readFile(new URL('manifest.json', world), 'utf8'))
@@ -261,6 +264,89 @@ test('the score wrapper owns GPU resource bindings', () => {
       return true
     },
   )
+})
+
+const constantScore = 'fn score(cell: EarthCell) -> f32 { return 1.0; }'
+
+function geographicPredicate(region: Parameters<typeof composeGeographicShader>[1]) {
+  const { source } = composeGeographicShader(constantScore, region)
+  // The generated WGSL boolean expression uses the same operators as JavaScript.
+  const expression = source.match(/\blet inside = ([^;]+);/)?.[1]
+  assert.ok(expression)
+  return (latitude: number, longitude: number) =>
+    runInNewContext(expression, {
+      cell: { latitude_deg: Math.fround(latitude), longitude_deg: Math.fround(longitude) },
+      has_data: (value: number) => value > PLANET_NO_DATA,
+    })
+}
+
+test('geographic bounds validate finite coordinates, ordering and nonzero spans', () => {
+  const draft = { south: ' -90 ', north: '+90', west: '-180', east: '180' }
+  assert.deepEqual(parseGeographicRegion(draft), { region: { south: -90, north: 90, west: -180, east: 180 } })
+  assert.deepEqual(parseGeographicRegion({ ...draft, west: '160', east: '-160' }), {
+    region: { south: -90, north: 90, west: 160, east: -160 },
+  })
+  for (const south of ['', 'NaN', 'Infinity', '0xff', '-90.01', '91']) {
+    assert.equal(parseGeographicRegion({ ...draft, south }).field, 'south')
+  }
+  assert.equal(parseGeographicRegion({ ...draft, south: '80', north: '70' }).field, 'north')
+  assert.equal(parseGeographicRegion({ ...draft, north: '-90' }).field, 'north')
+  assert.equal(parseGeographicRegion({ ...draft, west: '-181' }).field, 'west')
+  assert.equal(parseGeographicRegion({ ...draft, east: '181' }).field, 'east')
+  assert.equal(parseGeographicRegion({ ...draft, west: '0', east: '0' }).field, 'east')
+  assert.equal(parseGeographicRegion({ ...draft, west: '180', east: '-180' }).field, 'east')
+})
+
+test('geographic score predicates include edges, exclude padding and support crossing the antimeridian', () => {
+  const ordinary = geographicPredicate({ south: -20, north: 20, west: -5, east: 15 })
+  assert.equal(ordinary(-20, -5), true)
+  assert.equal(ordinary(20, 15), true)
+  assert.equal(ordinary(-20.25, 0), false)
+  assert.equal(ordinary(20.25, 0), false)
+  assert.equal(ordinary(0, -5.25), false)
+  assert.equal(ordinary(0, 15.25), false)
+
+  const crossing = geographicPredicate({ south: -20, north: 20, west: 160, east: -160 })
+  for (const longitude of [160, 170, 180, -180, -170, -160]) assert.equal(crossing(0, longitude), true)
+  for (const longitude of [0, 159.75, -159.75, PLANET_NO_DATA]) assert.equal(crossing(0, longitude), false)
+  assert.equal(crossing(21, 180), false)
+  assert.equal(crossing(PLANET_NO_DATA, 180), false)
+
+  const wholeEarth = geographicPredicate({ south: -90, north: 90, west: -180, east: 180 })
+  assert.equal(wholeEarth(-90, -180), true)
+  assert.equal(wholeEarth(90, 180), true)
+
+  const fractional = geographicPredicate({ south: -20, north: 20, west: 10.0000001, east: 11.9999999 })
+  assert.equal(fractional(0, 10), false)
+  assert.equal(fractional(0, 11), true)
+  assert.equal(fractional(0, 12), false)
+})
+
+test('geographic composition preserves user positions and publishes missing scores until the region is cleared', () => {
+  const call = 'moon_point(10.0, 20.0)'
+  const source = `/* fn score /* nested */ */\nconst s0000 = 1.0;\nfn /* entry */ score(pixel: EarthCell) -> f32 {\n  let point = ${call};\n  return s0000;\n}`
+  const region = { south: -15, north: 30, west: 160, east: -160 }
+  const restricted = composeGeographicShader(source, region)
+  assert.equal(restricted.source.slice(0, source.length), source.replace('*/ score(pixel', '*/ s0001(pixel'))
+  assert.equal(restricted.source.indexOf(call), source.indexOf(call))
+  assert.deepEqual(restricted.wrapper?.originalScore, { line: 3, column: 16, length: 5 })
+  const points = {
+    samples: [{ body: 'moon' as const, latitude: 10, longitude: 20, measurements: [], partial: false }],
+    calls: [{ body: 'moon' as const, offset: source.indexOf(call), length: call.length, slot: 0 }],
+  }
+  const { code } = prepareScoreShader(restricted.source, manifest, points)
+  assert.match(code, /let point = p000000000\(10\.0, 20\.0\)/)
+  assert.match(code, /let longitude = select\(NO_DATA/)
+  assert.match(code, /return select\(NO_SCORE, result, inside\)/)
+  assert.match(code, new RegExp(`result < 0\\.0\\) \\{\\s+return ${SCORE_MISSING}u;`))
+  assert.notEqual(composeGeographicShader(source, { ...region, north: 31 }).source, restricted.source)
+  assert.deepEqual(composeGeographicShader(source, null), { source })
+  assert.doesNotMatch(
+    prepareScoreShader(composeGeographicShader(source, null).source, manifest, points).code,
+    /let inside =/,
+  )
+  const duplicate = `${constantScore}\n${constantScore}`
+  assert.equal(composeGeographicShader(duplicate, region).source, duplicate)
 })
 
 test('float32 physical fields retain the exact encoded measurement for generated queries', () => {
