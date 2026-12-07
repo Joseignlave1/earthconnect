@@ -8,6 +8,7 @@
  * - Supports both ArrayBuffer (offline/test) and query-range HTTP sources (`?r=start-length`)
  *   against Cloudflare R2 with lock-free immutable caching and zero CORS preflights.
  */
+import { raceAbort } from '../earth-score/abort.ts'
 
 export const ECP1_MAGIC = 0x31504345 // 'ECP1' little-endian
 export const ECP1_VERSION = 1
@@ -22,9 +23,9 @@ const FLAG_CONSTANT = 1 << 2
 const FLAG_MASK_REF = 1 << 3
 const FLAG_VALID_SCALAR = 1 << 4
 
-const STATUS_AVAILABLE = 1
-const STATUS_NO_DATA = 2
-const STATUS_OUTSIDE_COVERAGE = 3
+export const STATUS_AVAILABLE = 1
+export const STATUS_NO_DATA = 2
+export const STATUS_OUTSIDE_COVERAGE = 3
 
 const PLANET_RADII_M = { moon: 1_737_400, mars: 3_396_190 } as const
 
@@ -471,11 +472,7 @@ export class Ecp1PackReader {
     })
   }
 
-  private async resolveMask(
-    entry: Ecp1TileEntry,
-    inlineCompressed: Uint8Array | null,
-    signal?: AbortSignal,
-  ): Promise<Uint8Array | null> {
+  private async resolveMask(entry: Ecp1TileEntry, inlineCompressed: Uint8Array | null): Promise<Uint8Array | null> {
     if ((entry.flags & FLAG_HAS_MASK) === 0) return null
     if (entry.flags & FLAG_MASK_REF) {
       const refIdx = entry.maskLen
@@ -485,7 +482,7 @@ export class Ecp1PackReader {
       if (!ref || (ref.flags & FLAG_MASK_REF) !== 0) {
         throw new Error(`Invalid ECP1 FLAG_MASK_REF target index ${refIdx}`)
       }
-      const refMaskCompressed = await this.source.readRange(ref.offset + ref.obuLen, ref.maskLen, signal)
+      const refMaskCompressed = await this.source.readRange(ref.offset + ref.obuLen, ref.maskLen)
       const decoded = await inflateRaw(refMaskCompressed)
       this.maskCache.set(refIdx, decoded)
       return decoded
@@ -493,8 +490,8 @@ export class Ecp1PackReader {
     return inflateRaw(inlineCompressed ?? new Uint8Array(0))
   }
 
-  private async decodeAv1Values(obu: Uint8Array, lo: number, span: number, values: Float32Array, signal?: AbortSignal) {
-    const decoded10 = this.av1Decoder ? await this.av1Decoder(obu, this.tileSize, signal) : null
+  private async decodeAv1Values(obu: Uint8Array, lo: number, span: number, values: Float32Array) {
+    const decoded10 = this.av1Decoder ? await this.av1Decoder(obu, this.tileSize) : null
     if (decoded10) {
       const view = new DataView(decoded10.yPlane.buffer, decoded10.yPlane.byteOffset, decoded10.yPlane.byteLength)
       const inv = 1 / Math.max(1, decoded10.maxVal)
@@ -511,14 +508,14 @@ export class Ecp1PackReader {
     for (let i = 0; i < values.length; i++) values[i] = lo + norm[i] * span
   }
 
-  private async decodeTileUncached(entry: Ecp1TileEntry, signal?: AbortSignal): Promise<DecodedTile> {
+  private async decodeTileUncached(entry: Ecp1TileEntry): Promise<DecodedTile> {
     const inlineMaskLen = entry.flags & FLAG_MASK_REF ? 0 : entry.maskLen
     const totalLen = entry.obuLen + inlineMaskLen
-    const payload = totalLen > 0 ? await this.source.readRange(entry.offset, totalLen, signal) : new Uint8Array(0)
+    const payload = totalLen > 0 ? await this.source.readRange(entry.offset, totalLen) : new Uint8Array(0)
     const obu = payload.subarray(0, entry.obuLen)
     const maskCompressed = inlineMaskLen > 0 ? payload.subarray(entry.obuLen, totalLen) : null
 
-    const valid = await this.resolveMask(entry, maskCompressed, signal)
+    const valid = await this.resolveMask(entry, maskCompressed)
     const values = new Float32Array(this.tileSize * this.tileSize)
     const span = entry.hi - entry.lo
 
@@ -527,7 +524,7 @@ export class Ecp1PackReader {
     } else if (entry.flags & FLAG_VALID_SCALAR) {
       await decodeValidScalarTile(obu, valid, entry.lo, span, values)
     } else {
-      await this.decodeAv1Values(obu, entry.lo, span, values, signal)
+      await this.decodeAv1Values(obu, entry.lo, span, values)
     }
 
     if (entry.flags & FLAG_LOG_ENCODED) {
@@ -548,7 +545,8 @@ export class Ecp1PackReader {
     }
     let inflight = this.inflightTiles.get(key)
     if (!inflight) {
-      inflight = this.decodeTileUncached(entry, signal).then(
+      // Different point selections can share this tile. Each cancels only its own wait.
+      inflight = this.decodeTileUncached(entry).then(
         result => {
           this.inflightTiles.delete(key)
           this.decodedCache.set(key, result)
@@ -565,7 +563,7 @@ export class Ecp1PackReader {
       )
       this.inflightTiles.set(key, inflight)
     }
-    return inflight
+    return raceAbort(inflight, signal)
   }
 
   private async sampleLayer(
@@ -574,6 +572,7 @@ export class Ecp1PackReader {
     lat: number,
     signal?: AbortSignal,
   ): Promise<{ status: number; value: number | null }> {
+    signal?.throwIfAborted()
     const layer = this.layers[layerId]
     const xy = projectToLayer(layer, lon, lat)
     if (!xy) return { status: STATUS_OUTSIDE_COVERAGE, value: null }
