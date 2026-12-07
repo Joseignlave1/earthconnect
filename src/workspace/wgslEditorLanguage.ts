@@ -1,6 +1,14 @@
 import * as monaco from 'monaco-editor'
 import type { CompletionItem, Hover, Position, Range } from 'vscode-languageserver-types'
-import { EARTH_CELL_FIELDS } from '../earth-score/custom-shader.ts'
+import {
+  formatCompletionField,
+  formatHoverField,
+  matchingFields,
+  missingHoverMetadata,
+  shaderFieldsAt,
+  WGSL_BUILTIN_DOCUMENTATION as builtins,
+  type ShaderFieldDocumentation,
+} from './shaderDocumentation'
 import { registerSharedWgslAnalyzer } from './planetaryShaderAnalysis'
 import { assembleShaderProject, findShaderLocation } from './shaderProject'
 import type { WgslDiagnostic, WgslEditorState } from './wgslEditorSession'
@@ -9,27 +17,6 @@ import { wgslKeywords as keywords, wgslLanguageId as language, wgslTypes as type
 
 const analyzerOwner = 'wgsl-analyzer'
 const gpuOwner = 'webgpu'
-const builtins: Readonly<Record<string, string>> = {
-  abs: 'Returns the absolute value.',
-  clamp: 'Clamps a value between a lower and upper bound.',
-  distance: 'Returns the distance between two points.',
-  dot: 'Returns the dot product of two vectors.',
-  exp: 'Raises e to the power of its argument.',
-  length: 'Returns the magnitude of a vector.',
-  max: 'Returns the larger of two values.',
-  min: 'Returns the smaller of two values.',
-  mix: 'Interpolates linearly between two values.',
-  normalize: 'Returns a unit vector in the same direction.',
-  pow: 'Raises the first argument to the power of the second.',
-  select: 'Returns the first value when the condition is false, or the second when true.',
-  smoothstep: 'Interpolates smoothly between two edge values.',
-  sqrt: 'Returns the square root of a nonnegative value.',
-  has_data: 'Returns true when this field contains a usable measurement.',
-  moon_point: 'Return typed Moon measurements at a constant latitude and longitude in degrees.',
-  mars_point: 'Return typed Mars measurements at a constant latitude and longitude in degrees.',
-  NO_SCORE: 'Return this value to exclude the current cell from the map.',
-}
-
 function virtualSource(prelude: string, code: string) {
   return prelude ? code + '\n' + prelude : code
 }
@@ -94,21 +81,16 @@ function editorSuggestion(
   }
 }
 
-const earthCellFieldLookup = new Map(
-  EARTH_CELL_FIELDS.map(field => [field.name, { ...field, doc: `${field.description} (${field.unit})` }]),
-)
-
-function fallbackSuggestions(model: monaco.editor.ITextModel, position: monaco.Position, range: monaco.IRange) {
+function fallbackSuggestions(fields: readonly ShaderFieldDocumentation[] | undefined, range: monaco.IRange) {
   const kind = monaco.languages.CompletionItemKind
-  const before = model.getLineContent(position.lineNumber).slice(0, position.column - 1)
-  if (/\.\s*\w*$/.test(before)) {
-    return Array.from(earthCellFieldLookup.values(), ({ name, type, doc }) => ({
+  if (fields) {
+    const names = new Set(fields.map(field => field.name))
+    return Array.from(names, name => ({
       label: name,
       insertText: name,
       kind: kind.Field,
       range,
-      detail: type,
-      documentation: doc,
+      ...formatCompletionField(matchingFields(fields, name)),
     }))
   }
   return [
@@ -117,29 +99,49 @@ function fallbackSuggestions(model: monaco.editor.ITextModel, position: monaco.P
     ...Object.entries(builtins).map(([name, doc]) => ({
       label: name,
       insertText: name,
-      kind: name === 'NO_SCORE' ? kind.Constant : kind.Function,
+      kind: name === 'NO_SCORE' || name === 'NO_DATA' ? kind.Constant : kind.Function,
       range,
       documentation: doc,
     })),
   ]
 }
 
-// The upstream server can return no hover information. Keep common shader
-// functions, declarations and EarthCell field documentation available locally.
-function localHover(model: monaco.editor.ITextModel, position: monaco.Position, program: string) {
+function documentedSuggestion(
+  suggestion: monaco.languages.CompletionItem,
+  fields?: readonly ShaderFieldDocumentation[],
+) {
+  if (!fields) return suggestion
+  const label = typeof suggestion.label === 'string' ? suggestion.label : suggestion.label.label
+  const preferred =
+    typeof suggestion.documentation === 'string' ? suggestion.documentation : suggestion.documentation?.value
+  const help = formatCompletionField(matchingFields(fields, label, preferred))
+  return help ? { ...suggestion, ...help } : suggestion
+}
+
+function localHover(
+  model: monaco.editor.ITextModel,
+  position: monaco.Position,
+  prelude: string,
+  program: string,
+  analyzer?: monaco.IMarkdownString[],
+) {
   const token = model.getWordAtPosition(position)
-  if (!token) return null
+  if (!token) return analyzer ?? []
   const name = token.word
-  const field = earthCellFieldLookup.get(name)
-  if (field) {
-    return {
-      contents: [{ value: '`' + name + ': ' + field.type + '`' }, { value: field.doc }],
-    }
+  const offset = model.getOffsetAt({ lineNumber: position.lineNumber, column: token.startColumn })
+  const fields = shaderFieldsAt(prelude, model.getValue(), offset, program)
+  if (fields) {
+    const values = analyzer?.map(entry => entry.value)
+    const local = formatHoverField(matchingFields(fields, name, values?.join('\n')))
+    if (analyzer && values) return [...analyzer, ...missingHoverMetadata(values, local).map(value => ({ value }))]
+    return local.map(value => ({ value }))
   }
-  if (Object.hasOwn(builtins, name)) return { contents: [{ value: builtins[name] }] }
-  if (!/^[a-zA-Z_]\w*$/.test(name)) return null
-  const declaration = program.match(new RegExp('\\b(?:let|const|var|fn|struct)\\s+' + name + '\\b[^;{\\n]*'))
-  return declaration ? { contents: [{ value: '\x60\x60\x60wgsl\n' + declaration[0].trim() + '\n\x60\x60\x60' }] } : null
+  if (analyzer) return analyzer
+  if (Object.hasOwn(builtins, name)) return [{ value: builtins[name] }]
+  if (!/^[a-zA-Z_]\w*$/.test(name)) return []
+  const pattern = new RegExp('\\b(?:let|const|var|fn|struct)\\s+' + name + '\\b[^;{\\n]*')
+  const declaration = program.match(pattern) ?? prelude.match(pattern)
+  return declaration ? [{ value: '\x60\x60\x60wgsl\n' + declaration[0].trim() + '\n\x60\x60\x60' }] : []
 }
 
 const severity = {
@@ -207,6 +209,13 @@ export class WgslEditorLanguage {
           const segment = snapshot.segments.find(part => part.fileId === fileId)
           const word = model.getWordUntilPosition(position)
           const range = new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn)
+          const moduleSource = segment ? snapshot.source : this.assemble(fileId).source
+          const fields = shaderFieldsAt(
+            this.getProps().prelude,
+            model.getValue(),
+            model.getOffsetAt(position),
+            moduleSource,
+          )
           if (this.server && segment) {
             const text = this.virtualProgram
             const result = await this.server.complete(lspPosition(position, segment.startLine)).catch(() => null)
@@ -214,11 +223,13 @@ export class WgslEditorLanguage {
             const entries = Array.isArray(result) ? result : result?.items
             if (entries?.length)
               return {
-                suggestions: entries.map(item => editorSuggestion(item, range, segment.startLine, segment.lineCount)),
+                suggestions: entries.map(item =>
+                  documentedSuggestion(editorSuggestion(item, range, segment.startLine, segment.lineCount), fields),
+                ),
                 incomplete: !Array.isArray(result) && result?.isIncomplete,
               }
           }
-          return { suggestions: fallbackSuggestions(model, position, range) }
+          return { suggestions: fallbackSuggestions(fields, range) }
         },
       }),
     )
@@ -235,14 +246,19 @@ export class WgslEditorLanguage {
             if (token.isCancellationRequested || snapshot !== this.program || text !== this.virtualProgram) return null
             if (result) {
               const range = result.range && model.validateRange(editorRange(result.range, segment.startLine))
-              return { contents: hoverContents(result), range }
+              return {
+                contents: localHover(model, position, this.getProps().prelude, snapshot.source, hoverContents(result)),
+                range,
+              }
             }
           }
-          return localHover(
+          const contents = localHover(
             model,
             position,
-            segment ? this.virtualProgram : virtualSource(this.getProps().prelude, this.assemble(fileId).source),
+            this.getProps().prelude,
+            segment ? snapshot.source : this.assemble(fileId).source,
           )
+          return contents.length ? { contents } : null
         },
       }),
     )
