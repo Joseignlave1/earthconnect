@@ -59,6 +59,8 @@ export type WgslEditorProps = {
   onWorkbench?: (commands: WorkbenchCommands | null) => void
   /** Receives the assistant chat tab's content host while that tab is open. */
   onAssistantHost?: (host: HTMLElement | undefined) => void
+  /** Receives the data reference tab's content host while that tab is open. */
+  onDataReferenceHost?: (host: HTMLElement | undefined) => void
   diagnostics?: readonly WgslDiagnostic[]
   prelude?: string
   label?: string
@@ -201,6 +203,9 @@ export class WgslEditorSession {
       onAssistantHost: host => {
         if (!this.controller.signal.aborted || !host) this.getProps().onAssistantHost?.(host)
       },
+      onDataReferenceHost: host => {
+        if (!this.controller.signal.aborted || !host) this.getProps().onDataReferenceHost?.(host)
+      },
     }
   }
 
@@ -222,6 +227,7 @@ export class WgslEditorSession {
       onToggleVim: () => this.getProps().onToggleVim(),
       onShowPreview: id => bench.showPreview(id),
       onOpenAssistant: () => bench.showAssistant(),
+      onOpenDataReference: () => bench.showDataReference(),
       onRevealSource: async id => {
         if (this.getProps().modelFiles.find(file => file.id === id)?.closed) this.getProps().onReopenFile(id)
         await bench.focusShader(id)

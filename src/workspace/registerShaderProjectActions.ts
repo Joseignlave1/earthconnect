@@ -24,6 +24,7 @@ import {
 } from '@codingame/monaco-vscode-api/vscode/vs/platform/keybinding/common/keybindingsRegistry'
 import { assistantChatScheme } from './assistantChatEditor'
 import { registerFixWithAssistant } from './assistantQuickFix'
+import { dataReferenceScheme } from './dataReferenceEditor'
 import { buildLithologyGuard, LITHOLOGY_CATEGORIES } from './lithologyCategories'
 import { isBuiltInShaderFile, type ShaderFile, type ShaderFileKind } from './shaderProject'
 import { getPreviewFileId, shaderPreviewScheme } from './shaderPreviewEditor'
@@ -41,12 +42,14 @@ type ProjectActions = {
   onShowPreview: (id: string) => Promise<void>
   onRevealSource: (id: string) => Promise<void>
   onOpenAssistant: () => Promise<void>
+  onOpenDataReference: () => Promise<void>
 }
 
 const editorIsWgsl = ContextKeyExpr.equals('resourceLangId', wgslLanguageId)
 const editorIsPreview = ContextKeyExpr.equals('resourceScheme', shaderPreviewScheme)
 const editorIsAssistant = ContextKeyExpr.equals('resourceScheme', assistantChatScheme)
-const editorIsProject = ContextKeyExpr.or(editorIsWgsl, editorIsPreview, editorIsAssistant)
+const editorIsReference = ContextKeyExpr.equals('resourceScheme', dataReferenceScheme)
+const editorIsProject = ContextKeyExpr.or(editorIsWgsl, editorIsPreview, editorIsAssistant, editorIsReference)
 const vimKey = 'earthWgsl.vimEnabled'
 const closedFilesKey = 'earthWgsl.hasClosedFiles'
 const deletableFilesKey = 'earthWgsl.hasDeletableFiles'
@@ -85,6 +88,20 @@ function registerOpenAssistant(store: DisposableStore, open: () => Promise<void>
       weight: KeybindingWeight.WorkbenchContrib,
     }),
   )
+}
+
+function registerOpenDataReference(store: DisposableStore, open: () => Promise<void>) {
+  const command = { id: 'earthWgsl.openDataReference', title: 'Open Data Reference', icon: Codicon.book }
+  store.add(CommandsRegistry.registerCommand(command.id, open))
+  store.add(
+    MenuRegistry.appendMenuItem(MenuId.EditorTitle, {
+      command,
+      when: ContextKeyExpr.and(editorIsProject, editorIsReference.negate()),
+      group: 'navigation',
+      order: 11,
+    }),
+  )
+  store.add(MenuRegistry.appendMenuItem(MenuId.CommandPalette, { command, group: '2_wgsl' }))
 }
 
 function activeShaderEditor(service: IEditorService) {
@@ -252,6 +269,7 @@ export async function registerShaderProjectActions(project: ProjectActions) {
   }
   registerLithologyFilter(store, quickInput)
   registerOpenAssistant(store, project.onOpenAssistant)
+  registerOpenDataReference(store, project.onOpenDataReference)
   registerFixWithAssistant(store, project.onOpenAssistant)
   store.add(
     MenuRegistry.appendMenuItem(MenuId.EditorContext, {

@@ -19,6 +19,7 @@ import { coordinatesValid, pointKey } from './planetaryPointCache.ts'
 import { createEarthWorkspaceResources, type EarthWorkspaceResources } from './earthWorkspaceResources.ts'
 import type { GeographicRegion } from './geographicRegion.ts'
 import type { ResultsExportSnapshot } from './resultsExport.ts'
+import { usedVariableComparisons, type ResultComparabilityNotice } from './resultComparability.ts'
 import type { PlanetaryCall } from './planetaryShaderAnalysis.ts'
 import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 
@@ -81,6 +82,7 @@ export type WorkspaceState = {
   lastRunId: number
   shownRegion: GeographicRegion | null
   exportSnapshot: ResultsExportSnapshot | null
+  comparability: readonly ResultComparabilityNotice[]
   shaderDiagnostics: ScoreShaderError['diagnostics']
   shaderSource: string | null
 }
@@ -100,6 +102,7 @@ export const initialWorkspaceState: WorkspaceState = {
   lastRunId: 0,
   shownRegion: null,
   exportSnapshot: null,
+  comparability: [],
   shaderPartial: false,
   shaderDiagnostics: [],
   shaderSource: null,
@@ -358,6 +361,7 @@ export class EarthWorkspaceSession implements Commands {
         shaderActive: false,
         shaderPartial: false,
         planetarySamples: undefined,
+        comparability: [],
         lastRunId: this.lastRunId,
         busy: Boolean(this.resume),
         status: 'Recovering the Earth surface…',
@@ -492,6 +496,10 @@ export class EarthWorkspaceSession implements Commands {
         shaderPartial: partial,
         shownRegion: job.region,
         planetarySamples: points?.samples,
+        comparability: usedVariableComparisons(
+          job.source,
+          calls.map(call => call.body),
+        ),
         status: '',
         exportSnapshot: dataset ? { ...job, dataset, points, sites: topScoreSites(layout, peaks, peaks.length) } : null,
       })

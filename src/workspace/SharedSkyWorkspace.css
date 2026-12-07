@@ -41,6 +41,10 @@
   grid-template-columns: clamp(220px, 43vw, 680px) minmax(0, 1fr);
 }
 
+[data-workbench-failed] .sky-map {
+  container-type: inline-size;
+}
+
 .sky-workbench {
   --editor-bg: #000000;
   --editor-popup: #161616;
@@ -221,6 +225,9 @@
   display: grid;
   gap: 8px;
 }
+.sky-earth-tools[hidden] {
+  display: none;
+}
 .sky-legend {
   display: grid;
   gap: 6px;
@@ -290,7 +297,11 @@
   [data-workbench-failed] {
     grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
   }
-  [data-workbench-failed] .sky-workbench {
+  [data-workbench-failed] [data-workbench-failed] .sky-map {
+    container-type: inline-size;
+  }
+
+  .sky-workbench {
     min-height: 120px;
   }
 }
@@ -315,6 +326,7 @@
 }
 
 .sky-preview-footer {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -341,8 +353,12 @@
   white-space: nowrap;
 }
 
-.shared-sky .sky-map .sky-preview-footer button:hover {
+.shared-sky .sky-map .sky-preview-footer button:is(:hover:not(:disabled), [aria-expanded="true"]) {
   background: var(--vscode-toolbar-hoverBackground, #272727);
+}
+
+.shared-sky .sky-map .sky-preview-footer button:disabled {
+  color: var(--vscode-disabledForeground, #808080);
 }
 
 .shared-sky .sky-map .sky-preview-footer button:focus-visible {
@@ -381,6 +397,394 @@
   overflow-wrap: anywhere;
 }
 
+/* Point inspection panel (#14) */
+.sky-point-inspection {
+  --inspection-border: var(--vscode-editorGroupHeader-tabsBorder, #34303d);
+  --inspection-muted: var(--vscode-descriptionForeground, #aaa3b4);
+  position: absolute;
+  z-index: 3;
+  top: 12px;
+  right: 12px;
+  box-sizing: border-box;
+  width: min(360px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px;
+  border-color: var(--inspection-border);
+  border-radius: 6px;
+  background: var(--vscode-editorWidget-background, #120e1b);
+  color: var(--vscode-editor-foreground, #ddd);
+  font:
+    12px / 1.5 system-ui,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 520px) {
+  .sky-point-inspection {
+    top: 66px;
+    max-height: calc(100% - 78px);
+  }
+}
+
+.sky-point-inspection:focus-visible {
+  outline: 2px solid var(--vscode-focusBorder, var(--sky-accent));
+}
+
+.sky-point-inspection header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.sky-point-inspection h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sky-point-inspection p {
+  margin: 5px 0;
+}
+
+.shared-sky .sky-map .sky-point-inspection button {
+  min-height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.shared-sky .sky-map .sky-point-inspection button:hover {
+  background: var(--vscode-toolbar-hoverBackground, #272727);
+}
+
+.sky-point-inspection .sky-inspection-coordinates,
+.sky-inspection-overview > p {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+}
+
+.sky-inspection-coordinates > span,
+.sky-inspection-overview p > span,
+.sky-inspection-unit,
+.sky-inspection-group .sky-inspection-unavailable {
+  color: var(--inspection-muted);
+}
+
+.sky-inspection-coordinates strong,
+.sky-inspection-overview strong {
+  font-weight: 600;
+}
+
+.sky-inspection-overview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+}
+
+.sky-point-inspection .sky-inspection-score {
+  padding: 2px 6px;
+  border: 1px solid var(--inspection-border);
+  border-radius: 4px;
+  background: var(--vscode-toolbar-hoverBackground, #282130);
+}
+
+.sky-inspection-score strong {
+  color: var(--vscode-foreground, #f5e0ef);
+  font-size: 13px;
+}
+
+.sky-inspection-group {
+  margin-top: 6px;
+  border: 1px solid var(--inspection-border);
+  border-radius: 4px;
+}
+
+.sky-point-inspection summary {
+  cursor: pointer;
+}
+
+.sky-point-inspection summary:focus-visible {
+  outline: 2px solid var(--vscode-focusBorder, var(--sky-accent));
+  outline-offset: -2px;
+}
+
+.sky-inspection-group > summary {
+  padding: 4px 6px;
+  background: var(--vscode-editorGroupHeader-tabsBackground, #181321);
+  font-weight: 600;
+}
+
+.sky-inspection-group dl,
+.sky-inspection-group dd {
+  margin: 0;
+}
+
+.sky-inspection-group dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 40%);
+  gap: 0 8px;
+  padding: 3px 6px;
+  border-top: 1px solid var(--inspection-border);
+}
+
+.sky-inspection-group dd {
+  text-align: right;
+}
+
+.sky-inspection-group dd:not(.sky-inspection-metadata, .sky-inspection-unavailable) {
+  font-weight: 600;
+}
+
+.sky-inspection-unit {
+  font-weight: 400;
+}
+
+.sky-inspection-group .sky-inspection-metadata {
+  grid-column: 1 / -1;
+  color: var(--inspection-muted);
+  text-align: left;
+  font-size: 11px;
+}
+
+.sky-point-inspection .sky-inspection-metadata p {
+  margin: 2px 0 2px 10px;
+}
+
+.sky-inspection-error p {
+  color: var(--vscode-editorError-foreground, #ff7b72);
+}
+
+/* Comparison charts (#16) */
+.sky-comparison {
+  flex: 0 0 100%;
+  min-width: 0;
+  max-height: 18rem;
+  max-height: min(48cqh, 18rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--vscode-editorGroupHeader-tabsBorder, #242424);
+  padding: 6px 4px;
+  scrollbar-width: thin;
+}
+
+.sky-comparison p {
+  margin: 3px 0;
+}
+
+.sky-comparison-reference {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.sky-comparison-reference select {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--vscode-dropdown-border, #434343);
+  border-radius: 3px;
+  background: var(--vscode-dropdown-background, #161616);
+  color: var(--vscode-dropdown-foreground, inherit);
+  font: inherit;
+}
+
+.sky-comparison-charts {
+  display: grid;
+  gap: 5px;
+  margin: 6px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sky-comparison-chart {
+  padding: 4px 6px;
+  border: 1px solid var(--vscode-editorGroupHeader-tabsBorder, #242424);
+  border-radius: 4px;
+  background: var(--vscode-editor-background, #101010);
+}
+
+.sky-comparison-bar {
+  display: grid;
+  grid-template-columns: 5ch minmax(0, 1fr) 12ch;
+  align-items: center;
+  gap: 0 6px;
+}
+
+.sky-comparison-track {
+  position: relative;
+  overflow: hidden;
+  height: 6px;
+  border-radius: 2px;
+  background: var(--vscode-toolbar-hoverBackground, #272727);
+}
+
+.sky-comparison-track i,
+.sky-comparison-track b {
+  position: absolute;
+  inset-block: 0;
+}
+
+.sky-comparison-track b {
+  width: 2px;
+  translate: -1px;
+  background: var(--vscode-editor-foreground, #c9d1d9);
+  opacity: 0.55;
+}
+
+.sky-comparison-bar[data-body="earth"] i {
+  background: #71b9f1;
+}
+
+.sky-comparison-bar[data-body="moon"] i {
+  background: #c4b5fd;
+}
+
+.sky-comparison-bar[data-body="mars"] i {
+  background: #f4a47e;
+}
+
+.sky-comparison-value {
+  grid-column: 3;
+  text-align: right;
+}
+
+.sky-comparison-axis {
+  grid-column: 2;
+  display: flex;
+  justify-content: space-between;
+  color: var(--vscode-descriptionForeground, #a7a7a7);
+  font-size: 10px;
+}
+
+/* Geographic search region (#17) */
+.sky-region:not([hidden]) {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.sky-region-form {
+  position: absolute;
+  z-index: 3;
+  inset-inline-start: 0;
+  bottom: calc(100% + 5px);
+  box-sizing: border-box;
+  inline-size: min(272px, calc(100cqw - var(--sky-edge) - 8px));
+  padding: clamp(8px, 5cqw, 16px);
+  border-color: var(--vscode-editorWidget-border, var(--sky-border));
+  color: var(--vscode-editor-foreground, var(--sky-bright));
+  background: var(--vscode-editorWidget-background, #211829);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.sky-preview-footer .sky-region:not([hidden]) {
+  position: static;
+}
+
+.sky-preview-footer .sky-region-form {
+  inset-inline-start: 7px;
+  inline-size: min(272px, calc(100% - 14px));
+  max-block-size: calc(100cqh - 100% - 12px);
+  overflow: auto;
+}
+
+.sky-region-form fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.sky-region-form legend {
+  max-inline-size: 100%;
+  padding: 0;
+  margin-bottom: 10px;
+  font-weight: 600;
+}
+
+.sky-region-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px clamp(8px, 5cqw, 14px);
+}
+
+.sky-region-fields label {
+  display: grid;
+  min-inline-size: 0;
+  gap: 4px;
+}
+
+.sky-region-fields input {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  padding: 5px 7px;
+  border: 1px solid var(--vscode-input-border, var(--sky-border));
+  border-radius: 3px;
+  background: var(--vscode-input-background, #150f1e);
+  color: inherit;
+  font: inherit;
+}
+
+.sky-region-form p {
+  margin: 10px 0 0;
+}
+
+.sky-region-form .sky-region-error {
+  color: var(--vscode-errorForeground, #ffcee0);
+}
+
+.sky-region-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.shared-sky .sky-map .sky-region-actions button {
+  min-height: 28px;
+  max-inline-size: 100%;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: var(--vscode-button-secondaryBackground, #3a3d41);
+  color: var(--vscode-button-secondaryForeground, #fff);
+  white-space: normal;
+}
+
+.shared-sky .sky-map .sky-region-actions button:hover:enabled {
+  background: var(--vscode-button-secondaryHoverBackground, #45494e);
+}
+
+.shared-sky .sky-map .sky-region-actions button[type="submit"] {
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #fff);
+  font-weight: 600;
+}
+
+.shared-sky .sky-map .sky-region-actions button[type="submit"]:hover {
+  background: var(--vscode-button-hoverBackground, #1177bb);
+}
+
+.sky-region-status {
+  color: var(--vscode-descriptionForeground, var(--sky-muted));
+  font-size: 12px;
+}
+
 .sky-point-picker {
   display: flex;
   align-items: center;
@@ -408,6 +812,10 @@
   position: fixed;
   inset: auto;
   margin: 0;
+}
+
+.sky-point-menu,
+.sky-export-menu {
   padding: 4px;
   max-width: calc(100vw - 8px);
   border: 1px solid var(--vscode-menu-border, #353535);
@@ -422,6 +830,23 @@
 
 .sky-point-menu:popover-open {
   display: grid;
+}
+
+.sky-export-positioner {
+  z-index: 100;
+}
+
+.sky-export-menu [role="menuitem"] {
+  min-height: 24px;
+  min-width: 72px;
+  padding: 3px 9px;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.sky-export-menu [data-highlighted] {
+  background: var(--vscode-menu-selectionBackground, #272727);
+  color: var(--vscode-menu-selectionForeground, #fff);
 }
 
 .shared-sky .sky-map .sky-point-menu button,

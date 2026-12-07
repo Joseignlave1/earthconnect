@@ -15,7 +15,18 @@ import moonCamera from '../assets/moon-camera.webp'
 import type { WorkspaceAssets } from './workspaceAssets.ts'
 import type { WgslDiagnostic } from './WgslEditor'
 import type { PreviewControl } from './assistantToolHost.ts'
+import { GeographicRegionControl } from './GeographicRegionControl.tsx'
+import { sameGeographicRegion, type GeographicRegion } from './geographicRegion.ts'
+import {
+  SceneEarthTools,
+  SceneInspection,
+  ScenePreviewFooter,
+  type Projection,
+  type SceneEngine,
+  type SceneStatus,
+} from './ScenePreviewFooter.tsx'
 import { usePreviewControl } from './usePreviewControl.ts'
+import { usePointInspection } from './usePointInspection.tsx'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources'
 import { formatPointCall, type PlanetaryCoordinates } from './planetaryPointCache.ts'
 import {
@@ -27,7 +38,6 @@ import {
 import { useEarthWorkspace } from './useEarthWorkspace'
 
 type World = 'earth' | BodyId
-type Projection = 'globe' | 'plane'
 type Point = { latitude: number; longitude: number }
 
 const worlds = ['earth', 'moon', 'mars'] as const
@@ -296,11 +306,11 @@ type SkySceneProps = {
   onControl?: (control: PreviewControl | null) => void
 }
 
-type SceneEngine = ReturnType<typeof useEarthWorkspace>
 function useSceneShader(
   engine: SceneEngine,
   { assembled, visible = true, run, onReady, onDiagnostics, fileId }: SkySceneProps,
   canvas: RefObject<HTMLCanvasElement | null>,
+  region: GeographicRegion | null,
 ) {
   const [previewQueue] = useState(createShaderPreviewQueue)
   const diagnostics = engine.shaderDiagnostics
@@ -328,9 +338,9 @@ function useSceneShader(
   const sourceCode = assembled.source
   const updatePreview = useEffectEvent(() => {
     const parked = canvas.current?.closest('[hidden], [aria-hidden="true"]')
-    const next = previewQueue(sourceCode, run, visible && !parked, engine.busy)
+    const next = previewQueue(sourceCode, run, visible && !parked, engine.busy, region)
     if (next.cancel) cancelShader()
-    if (next.source !== undefined) runShader(next.source)
+    if (next.source !== undefined) runShader(next.source, region)
   })
   useEffect(() => {
     // Let the renderer's mount effects settle before claiming the revision.
@@ -341,36 +351,15 @@ function useSceneShader(
     return () => {
       current = false
     }
-  }, [sourceCode, run, visible])
+  }, [sourceCode, run, visible, region])
 
   return failed || undefined
-}
-
-type SceneStatus = {
-  progress: string | false
-  partial: boolean
-  shaderError?: string
-  error: string
-  retry: () => void
 }
 
 function sceneStatus(earth: boolean, engine: SceneEngine, shaderError?: string): SceneStatus {
   const progress = (engine.busy || (earth && !engine.ready && !engine.error)) && engine.status
   const partial = earth && engine.shaderActive && engine.shaderPartial
   return { progress, partial, shaderError, error: engine.error, retry: engine.retry }
-}
-
-function inspectionReading(inspection: NonNullable<SceneEngine['inspection']>, shaderActive: boolean) {
-  const scoreLabel = shaderActive ? 'score' : 'similarity'
-  const inspectionScore =
-    inspection.score == null
-      ? shaderActive
-        ? 'Score unavailable'
-        : 'Similarity unavailable'
-      : `${(100 * inspection.score).toFixed(1)}% ${scoreLabel}`
-  const inspectionElevation =
-    inspection.elevation == null ? undefined : `${Math.round(inspection.elevation).toLocaleString()} m`
-  return { inspectionScore, inspectionElevation }
 }
 
 function WorldNavigation({ body, focus }: { body: World; focus: (body: World) => void }) {
@@ -416,135 +405,88 @@ function SceneMapStatus({ progress, partial, shaderError, error, retry }: SceneS
   )
 }
 
-function SceneEarthTools({
-  projection,
-  project,
-  engine,
-}: {
-  projection: Projection
-  project: (projection: Projection) => void
-  engine: SceneEngine
-}) {
-  return (
-    <div className="sky-earth-tools">
-      <div className="sky-projection sky-glass" role="group" aria-label="Earth projection">
-        <button type="button" aria-pressed={projection === 'globe'} onClick={() => project('globe')}>
-          Globe
-        </button>
-        <button type="button" aria-pressed={projection === 'plane'} onClick={() => project('plane')}>
-          Flat map
-        </button>
-      </div>
-      {engine.mapName && (
-        <aside
-          className="sky-legend sky-glass"
-          aria-label={engine.shaderActive ? 'Relative score' : 'Relative similarity'}
-        >
-          <strong>{engine.shaderActive ? 'Relative score' : 'Relative similarity'}</strong>
-          <i aria-hidden="true" />
-          <div>
-            <span>Lower</span>
-            <span>Higher</span>
-          </div>
-        </aside>
-      )}
-    </div>
+function useSceneRegion(engine: SceneEngine, fileId: string | undefined, earth: boolean) {
+  const [region, setRegion] = useState<GeographicRegion | null>(null)
+  const regionControl = fileId !== undefined && (
+    <GeographicRegionControl
+      region={region}
+      shownRegion={engine.shownRegion}
+      busy={engine.busy}
+      visible={earth && engine.ready}
+      onChange={next => setRegion(previous => (sameGeographicRegion(previous, next) ? previous : next))}
+    />
   )
+  return { region, regionControl }
 }
 
-function SceneInspection({
-  inspection,
-  shaderActive,
+function SceneViewport({
+  canvas,
+  openSurfaceActions,
+  body,
+  focus,
   footer,
-}: {
-  inspection: NonNullable<SceneEngine['inspection']>
-  shaderActive: boolean
-  footer?: boolean
-}) {
-  const { inspectionScore, inspectionElevation } = inspectionReading(inspection, shaderActive)
-  if (footer) {
-    return (
-      <div className="sky-preview-reading">
-        <span>{formatPoint(inspection)}</span>
-        <span>{inspectionScore}</span>
-        {inspectionElevation && <span title="Elevation">{inspectionElevation}</span>}
-      </div>
-    )
-  }
-  return (
-    <div className="sky-inspection sky-glass">
-      <strong>{formatPoint(inspection)}</strong>
-      <div>
-        <span>{inspectionScore}</span>
-        {inspectionElevation && <span>{inspectionElevation}</span>}
-      </div>
-    </div>
-  )
-}
-
-function ScenePreviewFooter({
-  pointPicker,
-  earth,
-  engine,
+  status,
+  showStandaloneEarth,
+  source,
   projection,
   project,
-  status: { progress, partial, shaderError, error, retry },
+  engine,
+  regionControl,
+  pointPicker,
+  inspectButton,
+  inspectionPanel,
 }: {
-  pointPicker: ReactNode
-  earth: boolean
-  engine: SceneEngine
+  canvas: RefObject<HTMLCanvasElement | null>
+  openSurfaceActions: (event: ReactMouseEvent<HTMLCanvasElement>) => void
+  body: World
+  focus: (body: World) => void
+  footer?: boolean
+  status: SceneStatus
+  showStandaloneEarth: boolean
+  source: BodyId | null
   projection: Projection
   project: (projection: Projection) => void
-  status: SceneStatus
+  engine: SceneEngine
+  regionControl: ReactNode
+  pointPicker: ReactNode
+  inspectButton: ReactNode
+  inspectionPanel: ReactNode
 }) {
-  const showEarthTools = earth && engine.ready
-  const toggleProjection = projection === 'globe' ? 'plane' : 'globe'
   return (
-    <footer className="sky-preview-footer" aria-label="Preview controls and status">
-      {pointPicker}
-      {showEarthTools && (
-        <button
-          type="button"
-          title={projection === 'globe' ? 'Switch to flat map' : 'Switch to globe'}
-          onClick={() => project(toggleProjection)}
-        >
-          {projection === 'globe' ? 'Globe' : 'Flat map'}
-        </button>
+    <div className="sky-preview-viewport">
+      <canvas
+        ref={canvas}
+        className="sky-canvas"
+        onContextMenu={openSurfaceActions}
+        aria-label="Interactive solar system. Use arrow keys to move and plus or minus to zoom."
+        tabIndex={0}
+      />
+      <div className="sky-map-overlay">
+        <WorldNavigation body={body} focus={focus} />
+        {!footer && <SceneMapStatus {...status} />}
+      </div>
+      {!footer && (
+        <SceneEarthTools
+          projection={projection}
+          project={project}
+          engine={engine}
+          regionControl={regionControl}
+          hidden={!showStandaloneEarth || !engine.ready}
+        />
       )}
-      {showEarthTools && engine.mapName && (
-        <div className="sky-preview-legend">
-          <span>{engine.shaderActive ? 'Relative score' : 'Relative similarity'}</span>
-          <span
-            className="sky-preview-ramp"
-            role="img"
-            aria-label="Lower scores in dark purple to higher scores in pale yellow"
-          >
-            <span aria-hidden="true">Lower</span>
-            <i />
-            <span aria-hidden="true">Higher</span>
-          </span>
+      {showStandaloneEarth && engine.inspection && (
+        <SceneInspection inspection={engine.inspection} shaderActive={engine.shaderActive} formatPoint={formatPoint}>
+          {inspectButton}
+        </SceneInspection>
+      )}
+      {!footer && source && (
+        <div className="sky-standalone-point-picker">
+          {pointPicker}
+          {inspectButton}
         </div>
       )}
-      {earth && engine.inspection && (
-        <SceneInspection inspection={engine.inspection} shaderActive={engine.shaderActive} footer />
-      )}
-      {progress && <span role="status">{progress}</span>}
-      {partial && (
-        <span className="sky-preview-warning" role="status">
-          Planetary point coverage is partial.
-        </span>
-      )}
-      {(error || shaderError !== undefined) && (
-        <div className="sky-preview-error">
-          <span role="alert">{error || shaderError}</span>
-          {error && (
-            <button type="button" onClick={retry}>
-              Retry
-            </button>
-          )}
-        </div>
-      )}
-    </footer>
+      {inspectionPanel}
+    </div>
   )
 }
 
@@ -555,8 +497,10 @@ export function SkyScene(props: SkySceneProps) {
   const [body, setBody] = useState<World>('earth')
   const [projection, setProjection] = useState<Projection>('globe')
   const [points, setPoints] = useState<Partial<Record<BodyId, Point>>>({})
+  const earth = body === 'earth'
   const engine = useEarthWorkspace(canvas, assets, pickPoint, resources, initialView)
-  const failed = useSceneShader(engine, props, canvas)
+  const { region, regionControl } = useSceneRegion(engine, fileId, earth)
+  const failed = useSceneShader(engine, props, canvas, region)
 
   function project(next: Projection) {
     setProjection(next)
@@ -598,11 +542,17 @@ export function SkyScene(props: SkySceneProps) {
     setPointActions({ x: event.clientX, y: event.clientY, trigger: event.currentTarget })
   }
 
-  const earth = body === 'earth'
   const source = earth ? null : body
   const showStandaloneEarth = !footer && earth
   const status = sceneStatus(earth, engine, failed?.message)
   const point = source ? points[source] : undefined
+  const { button: inspectButton, panel: inspectionPanel } = usePointInspection(
+    body,
+    point,
+    engine,
+    formatPoint,
+    props.visible,
+  )
   const pointPicker = source && (
     <PointPicker
       key={`${source}/${point?.latitude}/${point?.longitude}`}
@@ -623,34 +573,36 @@ export function SkyScene(props: SkySceneProps) {
       data-preview-file={fileId}
       data-with-footer={footer || undefined}
     >
-      <div className="sky-preview-viewport">
-        <canvas
-          ref={canvas}
-          className="sky-canvas"
-          onContextMenu={openSurfaceActions}
-          aria-label="Interactive solar system. Use arrow keys to move and plus or minus to zoom."
-          tabIndex={0}
-        />
-        <div className="sky-map-overlay">
-          <WorldNavigation body={body} focus={focus} />
-          {!footer && <SceneMapStatus {...status} />}
-        </div>
-        {showStandaloneEarth && engine.ready && (
-          <SceneEarthTools projection={projection} project={project} engine={engine} />
-        )}
-        {showStandaloneEarth && engine.inspection && (
-          <SceneInspection inspection={engine.inspection} shaderActive={engine.shaderActive} />
-        )}
-        {!footer && source && <div className="sky-standalone-point-picker">{pointPicker}</div>}
-      </div>
+      <SceneViewport
+        canvas={canvas}
+        openSurfaceActions={openSurfaceActions}
+        body={body}
+        focus={focus}
+        footer={footer}
+        status={status}
+        showStandaloneEarth={showStandaloneEarth}
+        source={source}
+        projection={projection}
+        project={project}
+        engine={engine}
+        regionControl={regionControl}
+        pointPicker={pointPicker}
+        inspectButton={inspectButton}
+        inspectionPanel={inspectionPanel}
+      />
 
       {footer && (
         <ScenePreviewFooter
           pointPicker={pointPicker}
+          inspectButton={inspectButton}
+          regionControl={regionControl}
           earth={earth}
           engine={engine}
           projection={projection}
           project={project}
+          fileId={fileId}
+          source={props.assembled.source}
+          formatPoint={formatPoint}
           status={status}
         />
       )}

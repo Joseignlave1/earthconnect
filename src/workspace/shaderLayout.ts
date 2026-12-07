@@ -2,7 +2,8 @@ export const EDITOR_LAYOUT_KEY = 'earth-connect-wgsl-editor-layout'
 
 export type PreviewLayoutTab = { previewFileId: string }
 export type AssistantLayoutTab = { assistant: true }
-export type LayoutTab = string | PreviewLayoutTab | AssistantLayoutTab
+export type DataReferenceLayoutTab = { dataReference: true }
+export type LayoutTab = string | PreviewLayoutTab | AssistantLayoutTab | DataReferenceLayoutTab
 
 export type SavedGroupLayout = {
   orientation: 0 | 1
@@ -25,11 +26,17 @@ export function isAssistantTab(tab: LayoutTab | undefined): tab is AssistantLayo
   return typeof tab === 'object' && 'assistant' in tab
 }
 
+export function isDataReferenceTab(tab: LayoutTab | undefined): tab is DataReferenceLayoutTab {
+  return typeof tab === 'object' && 'dataReference' in tab
+}
+
 function isLayoutTab(tab: unknown): tab is LayoutTab {
   if (typeof tab === 'string') return true
   if (typeof tab !== 'object' || tab === null) return false
   return (
-    ('previewFileId' in tab && typeof tab.previewFileId === 'string') || ('assistant' in tab && tab.assistant === true)
+    ('previewFileId' in tab && typeof tab.previewFileId === 'string') ||
+    ('assistant' in tab && tab.assistant === true) ||
+    ('dataReference' in tab && tab.dataReference === true)
   )
 }
 
