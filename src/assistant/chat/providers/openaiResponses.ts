@@ -1,5 +1,10 @@
 import {
+  type AssistantModel,
   DEFAULT_CONTEXT_LIMIT_TOKENS,
+  DEFAULT_MODEL,
+  DEFAULT_REASONING_EFFORT,
+  DEFAULT_SERVICE_TIER,
+  type HistoryMessage,
   type ModelConversation,
   ModelError,
   type ModelEvent,
@@ -53,6 +58,7 @@ export type OpenAIResponsesOptions = {
 
 function requestBody(request: ModelRequest, input: readonly Item[]) {
   return {
+    model: request.model ?? DEFAULT_MODEL,
     input,
     instructions: request.instructions,
     tools: request.tools.map(({ name, description, parameters }) => ({
@@ -67,6 +73,8 @@ function requestBody(request: ModelRequest, input: readonly Item[]) {
     include: ['reasoning.encrypted_content'],
     // The tool loop executes calls sequentially, so batching read/view calls avoids extra roundtrips safely.
     parallel_tool_calls: true,
+    reasoning: { effort: request.reasoningEffort ?? DEFAULT_REASONING_EFFORT },
+    service_tier: request.serviceTier ?? DEFAULT_SERVICE_TIER,
   }
 }
 
@@ -184,10 +192,15 @@ async function compactViaEndpoint(
   send: typeof fetch,
   compactUrl: string,
   input: readonly Item[],
-  instructions: string,
+  request: { instructions: string; model?: AssistantModel },
   signal: AbortSignal,
 ): Promise<{ output: Item[]; outputTokens?: number }> {
-  const response = await postJson(send, compactUrl, { input, instructions }, signal)
+  const body = {
+    input,
+    instructions: request.instructions,
+    ...(request.model ? { model: request.model } : {}),
+  }
+  const response = await postJson(send, compactUrl, body, signal)
   const data = (await response.json()) as { output?: unknown; usage?: RawUsage }
   if (!Array.isArray(data.output) || data.output.length === 0) {
     throw new ModelError('empty', 'The compaction endpoint returned no items.')
@@ -203,7 +216,7 @@ async function compactHistory(
   send: typeof fetch,
   compactUrl: string,
   items: readonly Item[],
-  instructions: string,
+  request: { instructions: string; model?: AssistantModel },
   signal: AbortSignal,
 ): Promise<{ items: Item[]; compacted: boolean }> {
   // Keep a newly appended user message verbatim after the compaction item so the model answers it directly.
@@ -211,7 +224,7 @@ async function compactHistory(
   const keepTail = tail !== undefined && tail.role === 'user' && tail.type === undefined && items.length > 1
   const toCompact = keepTail ? items.slice(0, -1) : items
   try {
-    const { output } = await compactViaEndpoint(send, compactUrl, toCompact, instructions, signal)
+    const { output } = await compactViaEndpoint(send, compactUrl, toCompact, request, signal)
     return { items: keepTail ? [...output, tail] : output, compacted: true }
   } catch (error) {
     if (!isMissingEndpoint(error)) throw error
@@ -240,6 +253,51 @@ function sanitizeRestoredItems(raw: readonly unknown[]): Item[] {
   return valid.slice(0, cut)
 }
 
+function extractUserItemText(item: Item): string | undefined {
+  if (item.role !== 'user') return undefined
+  if (typeof item.content === 'string') return item.content
+  if (!Array.isArray(item.content)) return undefined
+  const parts = item.content
+    .filter(
+      (part): part is { text: string } =>
+        typeof part === 'object' && part !== null && typeof (part as { text?: unknown }).text === 'string',
+    )
+    .map(part => part.text)
+  return parts.length ? parts.join('') : undefined
+}
+
+function toHistoryItem(message: HistoryMessage): Item {
+  return message.role === 'user'
+    ? { role: 'user', content: message.text }
+    : { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: message.text }] }
+}
+
+function missingPrefixEnd(prior: readonly HistoryMessage[], itemUsers: readonly string[]): number {
+  if (!itemUsers.length) return 0
+  for (let start = prior.length - 1; start >= 0; start--) {
+    if (prior[start].role !== 'user' || prior[start].text !== itemUsers[0]) continue
+    const suffixUsers = prior
+      .slice(start)
+      .filter(message => message.role === 'user')
+      .map(message => message.text)
+    if (suffixUsers.length === itemUsers.length && suffixUsers.every((text, index) => text === itemUsers[index])) {
+      return start
+    }
+  }
+  return 0
+}
+
+function recoverMissingHistory(items: Item[], prior: readonly HistoryMessage[]): Item[] {
+  if (!prior.length || items.some(item => item.type === 'compaction')) return items
+  const firstPriorUser = prior.find(message => message.role === 'user')?.text
+  if (firstPriorUser === undefined) return items
+  if (items.length === 0) return prior.map(toHistoryItem)
+  const itemUsers = items.map(extractUserItemText).filter((text): text is string => text !== undefined)
+  if (!itemUsers.length || itemUsers[0] === firstPriorUser) return items
+  const end = missingPrefixEnd(prior, itemUsers)
+  return end > 0 ? [...prior.slice(0, end).map(toHistoryItem), ...items] : items
+}
+
 export function createOpenAIResponsesConversation({
   url,
   compactUrl = `${url.replace(/\/+$/, '')}/compact`,
@@ -253,6 +311,10 @@ export function createOpenAIResponsesConversation({
   return {
     contextLimitTokens: compactInputTokens,
 
+    syncHistory(prior) {
+      items = recoverMissingHistory(items, prior)
+    },
+
     addUserMessage(text) {
       items.push({ role: 'user', content: text })
     },
@@ -263,7 +325,7 @@ export function createOpenAIResponsesConversation({
 
     async compact(request, signal) {
       if (!items.length) return { compacted: false }
-      const { output, outputTokens } = await compactViaEndpoint(send, compactUrl, items, request.instructions, signal)
+      const { output, outputTokens } = await compactViaEndpoint(send, compactUrl, items, request, signal)
       if (signal.aborted) throw signal.reason
       items = output
       lastInputTokens = 0
@@ -293,7 +355,7 @@ export function createOpenAIResponsesConversation({
         (lastInputTokens >= compactInputTokens || JSON.stringify(items).length > compactHistoryChars)
       let compacted = false
       if (needsCompact) {
-        const result = await compactHistory(send, compactUrl, items, request.instructions, signal)
+        const result = await compactHistory(send, compactUrl, items, request, signal)
         items = result.items
         compacted = result.compacted
         if (compacted) lastInputTokens = 0

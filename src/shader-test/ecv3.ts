@@ -11,6 +11,18 @@ import {
 import type { PackHandle } from './virtual-tiles.ts'
 
 export { Av1Height10Decoder, HeightToNormalEncoder, warmHeightPipelines, type DecodedHeight10 } from './ecv3Decoders.ts'
+export {
+  ECV3_FLAG_RIESZ8,
+  ECV3_FLAG_RIESZ_DCT,
+  ECV3_FLAG_RIESZ_RESIDUAL,
+  isEcv3RieszDct,
+  isEcv3RieszResidual,
+  isEcv3RieszTile,
+  RieszToNormalEncoder,
+  unpackEcv3RieszParams,
+  warmRieszPipelines,
+  type RieszNormalParams,
+} from './ecv3RieszEncoder.ts'
 export { Ecv3EdgeWarmer, ecv3ChunkRangeUrl, ecv3WarmChunksUrl, readEcv3PackRange, type Ecv3RangeFetchOptions }
 
 export const ECV3_MAGIC = 0x33564345 // 'ECV3' little-endian
@@ -19,6 +31,7 @@ export const ECV3_VERSION = 3
 const ECV3_TPL_GRAY8 = 0
 const ECV3_TPL_RGB8 = 1
 export const ECV3_TPL_HEIGHT10 = 3
+export const ECV3_FLAG_DUAL_OBU = 1
 
 export type Ecv3Template = {
   id: number
@@ -103,7 +116,19 @@ export function reassembleEcv3AvifBlob(tpl: Ecv3Template, obuBytes: Uint8Array):
 }
 
 export function isEcv3GrayscaleAlbedo(tpl: Ecv3Template): boolean {
-  return tpl.id === ECV3_TPL_GRAY8
+  return (tpl.id & 3) === ECV3_TPL_GRAY8
+}
+
+export function ecv3DualAlphaTemplateId(flags: number): number {
+  return (flags >>> 4) & 0x0f
+}
+
+export function parseDualObuPayload(bytes: Uint8Array): { rgb: Uint8Array; alpha: Uint8Array } | null {
+  if (bytes.byteLength < 6) return null
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const rgbLen = view.getUint32(0, true)
+  if (rgbLen === 0 || 4 + rgbLen >= bytes.byteLength) return null
+  return { rgb: bytes.subarray(4, 4 + rgbLen), alpha: bytes.subarray(4 + rgbLen) }
 }
 
 function findAvifBox(bytes: DataView, type: number, start: number, end: number): number {
@@ -118,7 +143,8 @@ function findAvifBox(bytes: DataView, type: number, start: number, end: number):
 
 export function isEcv3OpaqueAv1(tpl: Ecv3Template): boolean {
   if (tpl.mdatOff < 0 || tpl.mdatOff > tpl.bytes.length) return false
-  if (tpl.id !== ECV3_TPL_GRAY8 && tpl.id !== ECV3_TPL_RGB8) return false
+  const kind = tpl.id & 3
+  if (kind !== ECV3_TPL_GRAY8 && kind !== ECV3_TPL_RGB8) return false
   const bytes = new DataView(tpl.bytes.buffer, tpl.bytes.byteOffset, tpl.bytes.byteLength)
   const meta = findAvifBox(bytes, 0x6d657461, 0, tpl.mdatOff) // meta
   if (meta < 0) return false
@@ -148,6 +174,25 @@ export function decodeEcv3Bitmap(tpl: Ecv3Template, bytes: Uint8Array): Promise<
   })
 }
 
+export async function decodeEcv3DualBitmaps(
+  rgbTpl: Ecv3Template,
+  alphaTpl: Ecv3Template,
+  bytes: Uint8Array,
+): Promise<{ bitmap: ImageBitmap; alphaBitmap: ImageBitmap }> {
+  const parts = parseDualObuPayload(bytes)
+  if (!parts) throw new Error('Invalid ECV3 dual-OBU payload.')
+  const [rgbRes, alphaRes] = await Promise.allSettled([
+    decodeEcv3Bitmap(rgbTpl, parts.rgb),
+    decodeEcv3Bitmap(alphaTpl, parts.alpha),
+  ])
+  if (rgbRes.status === 'fulfilled' && alphaRes.status === 'fulfilled') {
+    return { bitmap: rgbRes.value, alphaBitmap: alphaRes.value }
+  }
+  if (rgbRes.status === 'fulfilled') rgbRes.value.close()
+  if (alphaRes.status === 'fulfilled') alphaRes.value.close()
+  throw rgbRes.status === 'rejected' ? rgbRes.reason : (alphaRes as PromiseRejectedResult).reason
+}
+
 export async function decodeEcv3Albedo(
   tpl: Ecv3Template,
   bytes: Uint8Array,
@@ -165,6 +210,34 @@ export async function decodeEcv3Albedo(
   const bitmap = await decodeEcv3Bitmap(tpl, bytes)
   if (!request.signal.aborted && !request.isStale()) return { bitmap }
   bitmap.close()
+  return null
+}
+
+export async function decodeEcv3DualAlbedo(
+  rgbTpl: Ecv3Template,
+  alphaTpl: Ecv3Template,
+  bytes: Uint8Array,
+  decoder: Av1OpaqueAlbedoDecoder | null,
+  request: Ecv3DecodeRequest,
+): Promise<{ frame: VideoFrame; alphaFrame: VideoFrame } | { bitmap: ImageBitmap; alphaBitmap: ImageBitmap } | null> {
+  const parts = parseDualObuPayload(bytes)
+  if (!parts) return null
+  if (decoder && isEcv3OpaqueAv1(rgbTpl) && isEcv3OpaqueAv1(alphaTpl)) {
+    const [frame, alphaFrame] = await Promise.all([
+      decoder.decode(parts.rgb, request),
+      decoder.decode(parts.alpha, request),
+    ])
+    if (frame && alphaFrame && !request.signal.aborted && !request.isStale()) {
+      return { frame, alphaFrame }
+    }
+    frame?.close()
+    alphaFrame?.close()
+  }
+  if (request.signal.aborted || request.isStale()) return null
+  const result = await decodeEcv3DualBitmaps(rgbTpl, alphaTpl, bytes)
+  if (!request.signal.aborted && !request.isStale()) return result
+  result.bitmap.close()
+  result.alphaBitmap.close()
   return null
 }
 
@@ -240,7 +313,7 @@ export async function loadEcv3PackIndex(
   const levelCount = probe.u16()
   const tplCount = probe.u16()
   const tileCount = probe.u32()
-  if (packId !== expectedPackId || tileCount === 0 || tileCount > 65536 || tplCount > 16) return null
+  if (packId !== expectedPackId || tileCount === 0 || tileCount > 65536 || tplCount > 32) return null
 
   probe.skip(4)
   const templates = readEcv3Templates(probe, tplCount)

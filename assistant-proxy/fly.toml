@@ -1,0 +1,26 @@
+app = "earth-connect-assistant"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  OPENAI_MODEL = "gpt-6.2-sol"
+  ALLOWED_MODELS = "gpt-6.2-sol,gpt-6.1-terra,gpt-6-luna"
+  REASONING_EFFORT = "high"
+  MAX_OUTPUT_TOKENS = "16384"
+  MAX_BODY_BYTES = "524288"
+  ALLOWED_ORIGINS = "https://earth-connect.pages.dev,https://*.earth-connect.pages.dev,http://localhost:5173,http://127.0.0.1:5173"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

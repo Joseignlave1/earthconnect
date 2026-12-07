@@ -1,10 +1,16 @@
 import { Bc7TileEncoder, warmBc7Pipeline } from './bc7-gpu.ts'
 import {
+  AlbedoTileCompositor,
   HeightToNormalEncoder,
+  RieszToNormalEncoder,
+  warmAlbedoCompositePipeline,
   warmHeightPipelines,
+  warmRieszPipelines,
   type DecodedHeight10,
   type HeightNormalParams,
+  type RieszNormalParams,
 } from './ecv3Decoders.ts'
+import { RIESZ_PARENT_GRAD_CAPACITY } from './ecv3RieszEncoder.ts'
 import type { Ecv3BodyState, Ecv3TileCacheConfig, Ecv3TileSlot } from './ecv3TileTypes.ts'
 import { generateTileMipmaps, tileMipView, warmTileMipPipeline } from './gpu.ts'
 import type { GpuWorkBatch } from './gpuWorkScheduler.ts'
@@ -40,6 +46,13 @@ export class Ecv3TileGpuPool<B extends string> {
   private tileStaging: GPUTexture | null = null
   private bc7: Bc7TileEncoder | null = null
   private heightEncoder: HeightToNormalEncoder | null = null
+  private rieszEncoder: RieszToNormalEncoder | null = null
+  private albedoCompositor: AlbedoTileCompositor | null = null
+  private batchCapacity = 1
+  private readonly parentGradByKey = new Map<string, number>()
+  private readonly parentGradKeys: (string | null)[] = Array(RIESZ_PARENT_GRAD_CAPACITY).fill(null)
+  private readonly parentGradUsed: number[] = Array(RIESZ_PARENT_GRAD_CAPACITY).fill(0)
+  private parentGradClock = 0
   poolTexture: GPUTexture
   allocated = false
   hasActiveFades = false
@@ -63,6 +76,8 @@ export class Ecv3TileGpuPool<B extends string> {
       if (!this.separate) warmBc7Pipeline(device, true)
     }
     warmHeightPipelines(device)
+    warmRieszPipelines(device)
+    warmAlbedoCompositePipeline(device)
     warmTileMipPipeline(device, false)
     if (this.separate) warmTileMipPipeline(device, true)
     this.pageW = config.baseCols << (config.levelCount - 1)
@@ -131,6 +146,7 @@ export class Ecv3TileGpuPool<B extends string> {
       const normal = this.separate ? track(this.createPoolTexture('normal', slotCapacity, false)) : null
       const bc7 = this.useBc7 ? track(new Bc7TileEncoder(this.device, VIRTUAL_TILE_SIZE, ECV3_TILE_MIPS)) : null
       const height = track(new HeightToNormalEncoder(this.device, batchCapacity))
+      const compositor = track(new AlbedoTileCompositor(this.device, batchCapacity))
       // Albedo copies queued by the CPU need a distinct layer per tile. GPU-generated
       // normals can reuse layer 0 because each is consumed in command order.
       const staging = track(
@@ -162,6 +178,8 @@ export class Ecv3TileGpuPool<B extends string> {
       this.bc7 = bc7
       this.tileStaging = staging
       this.heightEncoder = height
+      this.albedoCompositor = compositor
+      this.batchCapacity = batchCapacity
       this.allocated = true
     } catch (error) {
       for (const resource of created) resource.destroy()
@@ -177,23 +195,51 @@ export class Ecv3TileGpuPool<B extends string> {
     }
   }
 
-  uploadAlbedoSlot(batch: GpuWorkBatch, slotIndex: number, source: ImageBitmap | VideoFrame, grayscale: boolean) {
+  uploadAlbedoSlot(
+    batch: GpuWorkBatch,
+    slotIndex: number,
+    source: ImageBitmap | VideoFrame,
+    grayscale: boolean,
+    alphaSource?: ImageBitmap | VideoFrame,
+  ) {
     const texture = this.tileStaging
     const layer = batch.unitIndex + Number(this.useBc7)
+    const srcW = 'displayWidth' in source ? source.displayWidth : source.width
+    const srcH = 'displayHeight' in source ? source.displayHeight : source.height
+    const needsComposite =
+      Boolean(alphaSource) || (srcW > 0 && srcW < VIRTUAL_TILE_SIZE) || (srcH > 0 && srcH < VIRTUAL_TILE_SIZE)
+    let staged: { srcWidth: number; srcHeight: number; hasAlpha: boolean } | null = null
     try {
       if (!texture) return false
-      this.device.queue.copyExternalImageToTexture(
-        { source },
-        { texture, origin: [0, 0, layer], colorSpace: 'srgb', premultipliedAlpha: false },
-        TILE_SIZE,
-      )
+      if (needsComposite) {
+        if (!this.albedoCompositor) return false
+        staged = this.albedoCompositor.stage(source, alphaSource, batch.unitIndex)
+        if (!staged) return false
+      } else {
+        this.device.queue.copyExternalImageToTexture(
+          { source },
+          { texture, origin: [0, 0, layer], colorSpace: 'srgb', premultipliedAlpha: false },
+          TILE_SIZE,
+        )
+      }
     } catch {
       // Some adapters reject a decoded VideoFrame as an external image.
       return false
     } finally {
       source.close()
+      alphaSource?.close()
     }
     const encoder = batch.getEncoder()
+    if (staged && this.albedoCompositor) {
+      this.albedoCompositor.encode(
+        encoder,
+        batch.unitIndex,
+        staged.srcWidth,
+        staged.srcHeight,
+        staged.hasAlpha,
+        tileMipView(texture, layer),
+      )
+    }
     generateTileMipmaps(this.device, encoder, texture, layer, this.separate)
     if (this.bc7) {
       this.bc7.encodeIntoArrayLayer(
@@ -233,9 +279,151 @@ export class Ecv3TileGpuPool<B extends string> {
     this.bc7?.encodeIntoArrayLayer(encoder, { texture, layer }, { texture: pool, layer: poolLayer })
   }
 
+  private getParentGradLayer(body: B, key: number): number {
+    const mapKey = `${body}:${key}`
+    const layer = this.parentGradByKey.get(mapKey)
+    if (layer === undefined) return -1
+    this.parentGradUsed[layer] = ++this.parentGradClock
+    return layer
+  }
+
+  private allocateParentGradLayer(body: B, key: number, avoidLayer: number): number {
+    const mapKey = `${body}:${key}`
+    const existing = this.parentGradByKey.get(mapKey)
+    if (existing !== undefined && existing !== avoidLayer) {
+      this.parentGradUsed[existing] = ++this.parentGradClock
+      return existing
+    }
+    let bestLayer = -1
+    let bestUsed = Infinity
+    for (let i = 0; i < RIESZ_PARENT_GRAD_CAPACITY; i++) {
+      if (i === avoidLayer) continue
+      if (this.parentGradKeys[i] === null) {
+        bestLayer = i
+        break
+      }
+      if (this.parentGradUsed[i] < bestUsed) {
+        bestUsed = this.parentGradUsed[i]
+        bestLayer = i
+      }
+    }
+    if (bestLayer < 0) return -1
+    const oldKey = this.parentGradKeys[bestLayer]
+    if (oldKey !== null) this.parentGradByKey.delete(oldKey)
+    this.parentGradKeys[bestLayer] = mapKey
+    this.parentGradByKey.set(mapKey, bestLayer)
+    this.parentGradUsed[bestLayer] = ++this.parentGradClock
+    return bestLayer
+  }
+
+  evictParentGrad(body: B, key: number) {
+    const mapKey = `${body}:${key}`
+    const layer = this.parentGradByKey.get(mapKey)
+    if (layer === undefined) return
+    this.parentGradByKey.delete(mapKey)
+    this.parentGradKeys[layer] = null
+    this.parentGradUsed[layer] = 0
+  }
+
+  uploadRieszNormalSlot(
+    batch: GpuWorkBatch,
+    slotIndex: number,
+    source: ImageBitmap | VideoFrame,
+    opts: Omit<
+      RieszNormalParams,
+      'srcWidth' | 'srcHeight' | 'parentGradLayer' | 'parentNormalLayer' | 'writeGradLayer'
+    > & {
+      body: B
+      key: number
+      parentKey: number | null
+      parentNormalSlot: number
+      isNonLeaf: boolean
+    },
+  ): boolean {
+    const staging = this.tileStaging
+    const pool = this.normalPoolTexture
+    if (!staging) {
+      source.close()
+      return false
+    }
+    if (!this.rieszEncoder) {
+      this.rieszEncoder = new RieszToNormalEncoder(this.device, this.batchCapacity)
+    }
+    const riesz = this.rieszEncoder
+    let staged: { srcWidth: number; srcHeight: number } | null
+    try {
+      staged = riesz.stage(source, batch.unitIndex)
+      if (!staged) return false
+    } catch {
+      return false
+    } finally {
+      source.close()
+    }
+    const poolLayer = this.separate ? slotIndex : slotIndex + this.config.slotCapacity
+    const parentNormalLayer =
+      opts.parentNormalSlot >= 0
+        ? this.separate
+          ? opts.parentNormalSlot
+          : opts.parentNormalSlot + this.config.slotCapacity
+        : 0
+    const parentGradLayer =
+      opts.hasParent && opts.parentKey !== null ? this.getParentGradLayer(opts.body, opts.parentKey) : -1
+    const writeGradLayer = opts.isNonLeaf ? this.allocateParentGradLayer(opts.body, opts.key, parentGradLayer) : -1
+
+    const encoder = batch.getEncoder()
+    const parentNormalArrayView = pool.createView({
+      dimension: '2d-array',
+      baseMipLevel: 0,
+      mipLevelCount: 1,
+    })
+    riesz.encode(
+      encoder,
+      batch.unitIndex,
+      {
+        scale: opts.scale,
+        nzPower: opts.nzPower,
+        radiusMeters: opts.radiusMeters,
+        cols: opts.cols,
+        rows: opts.rows,
+        tx: opts.tx,
+        ty: opts.ty,
+        srcWidth: staged.srcWidth,
+        srcHeight: staged.srcHeight,
+        hasParent: opts.hasParent,
+        isDct: opts.isDct,
+        parentGradLayer,
+        parentNormalLayer,
+        writeGradLayer,
+      },
+      parentNormalArrayView,
+      tileMipView(staging, 0),
+    )
+    generateTileMipmaps(this.device, encoder, staging, 0, false)
+    if (this.bc7) {
+      this.bc7.encodeIntoArrayLayer(encoder, { texture: staging, layer: 0 }, { texture: pool, layer: poolLayer })
+    } else {
+      for (let mip = 0; mip < ECV3_TILE_MIPS; mip++) {
+        const size = VIRTUAL_TILE_SIZE >> mip
+        encoder.copyTextureToTexture(
+          { texture: staging, mipLevel: mip, origin: [0, 0, 0] },
+          { texture: pool, mipLevel: mip, origin: [0, 0, poolLayer] },
+          [size, size],
+        )
+      }
+    }
+    return true
+  }
+
   destroy(bodies: Record<B, Ecv3BodyState>) {
+    this.albedoCompositor?.destroy()
+    this.albedoCompositor = null
     this.heightEncoder?.destroy()
     this.heightEncoder = null
+    this.rieszEncoder?.destroy()
+    this.rieszEncoder = null
+    this.parentGradByKey.clear()
+    this.parentGradKeys.fill(null)
+    this.parentGradUsed.fill(0)
     this.bc7?.destroy()
     this.bc7 = null
     this.tileStaging?.destroy()

@@ -17,6 +17,7 @@ type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }
 export type Env = {
   OPENAI_API_KEY?: string
   OPENAI_MODEL?: string
+  ALLOWED_MODELS?: string
   REASONING_EFFORT?: string
   MAX_OUTPUT_TOKENS?: string
   MAX_BODY_BYTES?: string
@@ -30,6 +31,13 @@ const DEFAULT_MAX_BODY_BYTES = 512 * 1024
 const DEFAULT_MAX_OUTPUT_TOKENS = 4096
 
 class BodyTooLarge extends Error {}
+
+function parseAllowedModels(list: string | undefined): string[] {
+  return (list ?? '')
+    .split(',')
+    .map(model => model.trim())
+    .filter(Boolean)
+}
 
 function positiveInteger(value: string | undefined, fallback: number) {
   const parsed = Number(value)
@@ -117,10 +125,12 @@ async function proxyOpenAI(
   const json = await readJson(request, positiveInteger(env.MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES), cors)
   if (json.response) return json.response
   const isCompact = pathname === COMPACT_ROUTE
+  const allowedModels = parseAllowedModels(env.ALLOWED_MODELS)
   const checked = isCompact
-    ? buildCompactBody(json.value, { model: env.OPENAI_MODEL })
+    ? buildCompactBody(json.value, { model: env.OPENAI_MODEL, allowedModels })
     : buildResponsesBody(json.value, {
         model: env.OPENAI_MODEL,
+        allowedModels,
         maxOutputTokens: positiveInteger(env.MAX_OUTPUT_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS),
         reasoningEffort: env.REASONING_EFFORT || undefined,
       })

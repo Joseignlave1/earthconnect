@@ -79,14 +79,43 @@ test('the provider sends the whole conversation with function tools and streams 
   assert.equal(request.url, 'http://proxy/v1/responses')
   assert.equal(request.init.credentials, 'omit')
   assert.deepEqual(request.body, {
+    model: 'gpt-6.2-sol',
     input: [{ role: 'user', content: 'hi' }],
     instructions: 'Be brief.',
     tools: [{ type: 'function', ...tools[0], strict: false }],
     stream: true,
     include: ['reasoning.encrypted_content'],
     parallel_tool_calls: true,
+    reasoning: { effort: 'high' },
+    service_tier: 'default',
   })
-  assert.equal('model' in request.body, false, 'the proxy chooses the model')
+})
+
+test('the provider forwards custom model, reasoning effort, and service tier from the chat store', async () => {
+  const { sent, send } = fakeProxy([textReply('Ok')])
+  const store = createChatStore()
+  const loop = createToolLoop({
+    conversation: createOpenAIResponsesConversation({ url: 'http://proxy/v1/responses', fetch: send }),
+    getHost: () => null,
+    buildRequest: () => ({ instructions: 'Test', tools: [] }),
+  })
+  store.setResponder(loop.respond, loop.reset, loop.compact)
+  assert.equal(store.getSnapshot().model, 'gpt-6.2-sol')
+  assert.equal(store.getSnapshot().reasoningEffort, 'high')
+  assert.equal(store.getSnapshot().serviceTier, 'default')
+
+  store.setModel('gpt-6.1-terra')
+  store.setReasoningEffort('max')
+  store.setServiceTier('fast')
+  await store.send('hello')
+  assert.equal(sent[0].body.model, 'gpt-6.1-terra')
+  assert.deepEqual(sent[0].body.reasoning, { effort: 'max' })
+  assert.equal(sent[0].body.service_tier, 'fast')
+
+  store.clear()
+  assert.equal(store.getSnapshot().model, 'gpt-6.1-terra')
+  assert.equal(store.getSnapshot().reasoningEffort, 'max')
+  assert.equal(store.getSnapshot().serviceTier, 'fast')
 })
 
 test('output items, reasoning included, stay intact across normal turns for prefix caching and compact when huge', async () => {
@@ -750,4 +779,121 @@ test('chat persistence propagates storage load and save failures instead of swal
   await pSave.flush()
   assert.equal(savedCount, 1, 'subsequent writes still succeed after a failed flush')
   pSave.dispose()
+})
+
+test('changing model, reasoning, or speed before hydration does not wipe persisted chat history', async () => {
+  let resolveLoad!: (value: PersistedChat) => void
+  let cleared = false
+  let savedWrites = 0
+  const persisted: PersistedChat = {
+    version: 1,
+    messages: [
+      { id: 'm1', role: 'user', text: 'write me a poem' },
+      { id: 'm2', role: 'assistant', status: 'done', parts: [{ kind: 'text', text: 'A Small Difference' }] },
+    ],
+    modelState: {
+      lastInputTokens: 120,
+      items: [
+        { role: 'user', content: 'write me a poem' },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'A Small Difference' }] },
+      ],
+    },
+  }
+  const storage: ChatStorage = {
+    load: () =>
+      new Promise(resolve => {
+        resolveLoad = resolve
+      }),
+    save: async () => {
+      savedWrites++
+    },
+    clear: async () => {
+      cleared = true
+    },
+  }
+  const { sent, send } = fakeProxy([textReply('Still remember the poem!')])
+  const loop = createToolLoop({
+    conversation: createOpenAIResponsesConversation({ url: 'http://proxy/v1/responses', fetch: send }),
+    getHost: () => fakeHost(),
+  })
+  const store = createChatStore()
+  store.setResponder(loop.respond, loop.reset, loop.compact)
+  const persistence = attachChatPersistence(store, loop, storage)
+
+  // User switches model/tier while IndexedDB is still opening.
+  store.setModel('gpt-6-luna')
+  store.setReasoningEffort('medium')
+  store.setServiceTier('fast')
+
+  resolveLoad(persisted)
+  await persistence.ready
+
+  assert.equal(cleared, false, 'preference updates before hydrate must not clear storage')
+  assert.equal(savedWrites, 0)
+  assert.equal(store.getSnapshot().messages.length, 2)
+
+  // Preference updates after hydrate also should not trigger unnecessary storage writes.
+  store.setServiceTier('default')
+  assert.equal(savedWrites, 0)
+
+  await store.send('what do you remember?')
+  assert.equal((sent[0].body.input as unknown[]).length, 3, 'hydrated prior turns + new turn')
+  persistence.dispose()
+})
+
+test('desynced model history recovers missing earlier turns from visible chat history without undoing compaction', async () => {
+  // Case 1: Model state lost earlier turns (only contains later "syo" turn).
+  const { sent, send } = fakeProxy([textReply('I remember the poem and syo.')])
+  const conversation = createOpenAIResponsesConversation({ url: 'http://proxy/v1/responses', fetch: send })
+  conversation.restore?.({
+    lastInputTokens: 100,
+    items: [
+      { role: 'user', content: 'syo' },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'What would you like?' }] },
+    ],
+  })
+  const loop = createToolLoop({ conversation, getHost: () => fakeHost() })
+  const store = createChatStore()
+  store.setResponder(loop.respond, loop.reset, loop.compact)
+  store.hydrate({
+    messages: [
+      { id: 'm1', role: 'user', text: 'write me a poem' },
+      { id: 'm2', role: 'assistant', status: 'done', parts: [{ kind: 'text', text: 'A Small Difference' }] },
+      { id: 'm3', role: 'user', text: 'syo' },
+      { id: 'm4', role: 'assistant', status: 'done', parts: [{ kind: 'text', text: 'What would you like?' }] },
+    ],
+  })
+  await store.send('what do you remember?')
+  assert.deepEqual(sent[0].body.input, [
+    { role: 'user', content: 'write me a poem' },
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'A Small Difference' }] },
+    { role: 'user', content: 'syo' },
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'What would you like?' }] },
+    { role: 'user', content: 'what do you remember?' },
+  ])
+
+  // Case 2: Compacted history is NOT expanded back into raw turns.
+  const compactedProxy = fakeProxy([textReply('Compacted ok.')])
+  const compactedConv = createOpenAIResponsesConversation({
+    url: 'http://proxy/v1/responses',
+    fetch: compactedProxy.send,
+  })
+  compactedConv.restore?.({
+    lastInputTokens: 50,
+    items: [{ type: 'compaction', encrypted_content: 'opaque-compact' }],
+  })
+  const compactedLoop = createToolLoop({ conversation: compactedConv, getHost: () => fakeHost() })
+  const compactedStore = createChatStore()
+  compactedStore.setResponder(compactedLoop.respond, compactedLoop.reset, compactedLoop.compact)
+  compactedStore.hydrate({
+    messages: [
+      { id: 'm1', role: 'user', text: 'earlier' },
+      { id: 'm2', role: 'assistant', status: 'done', parts: [{ kind: 'text', text: 'Earlier reply' }] },
+    ],
+  })
+  await compactedStore.send('next')
+  assert.deepEqual(compactedProxy.sent[0].body.input, [
+    { type: 'compaction', encrypted_content: 'opaque-compact' },
+    { role: 'user', content: 'next' },
+  ])
 })

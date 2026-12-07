@@ -1,10 +1,12 @@
 import { getAssistantToolHost } from '../toolHostStore.ts'
-import { attachChatPersistence } from './chatPersistence.ts'
+import { attachChatPersistence, type LoopSnapshot } from './chatPersistence.ts'
 import { assistantChat, type ChatStore } from './chatStore.ts'
 import { createOpenAIResponsesConversation } from './providers/openaiResponses.ts'
 import { createToolLoop } from './toolLoop.ts'
 
 const connected = new WeakSet<ChatStore>()
+let activeLoop: ReturnType<typeof createToolLoop> | undefined
+let activePersistence: ReturnType<typeof attachChatPersistence> | undefined
 
 /**
  * Give the chat its model, through the assistant proxy at VITE_ASSISTANT_PROXY_URL (its base URL, such as
@@ -21,6 +23,19 @@ export function connectAssistantChat(
     getHost: getAssistantToolHost,
     onUsage: import.meta.env.DEV ? usage => console.debug('[assistant] tokens', usage) : undefined,
   })
+  const hotSnapshot = import.meta.hot?.data?.loopSnapshot as LoopSnapshot | undefined
+  if (hotSnapshot) loop.restore(hotSnapshot)
   store.setResponder(loop.respond, loop.reset, loop.compact)
-  attachChatPersistence(store, loop)
+  const persistence = attachChatPersistence(store, loop)
+  if (store === assistantChat) {
+    activeLoop = loop
+    activePersistence = persistence
+  }
 }
+
+import.meta.hot?.dispose(data => {
+  data.loopSnapshot = activeLoop?.snapshot()
+  activePersistence?.dispose()
+  activeLoop = undefined
+  activePersistence = undefined
+})

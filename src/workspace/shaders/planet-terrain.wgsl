@@ -162,6 +162,7 @@ struct PlanetShadeInput {
 struct TileSelection {
   valid: bool,
   slot: u32,
+  level: u32,
   tileUv: vec2f,
   dx: vec2f,
   dy: vec2f,
@@ -238,7 +239,7 @@ fn evalPlanetTileSlot(
   let fadeStart = select(1.4, .55, level == 0u);
   let fadeEnd = select(2.2, 1.15, level == 0u);
   if (tileMip >= fadeEnd) {
-    return TileSelection(false, 0u, vec2f(0.), vec2f(0.), vec2f(0.), 0., 0., usedFallback);
+    return TileSelection(false, 0u, 0u, vec2f(0.), vec2f(0.), vec2f(0.), 0., 0., usedFallback);
   }
   let spanShift = 4u - min(level, 4u);
   let tileOrigin = vec2f(vec2u(cell) >> vec2u(spanShift));
@@ -246,12 +247,12 @@ fn evalPlanetTileSlot(
   let tileUv = localUv * innerScale + (VIRTUAL_TILE_GUTTER / VIRTUAL_TILE_SIZE);
   let weight = 1. - smoothstep(fadeStart, fadeEnd, tileMip);
   let mag = 1. - smoothstep(.18, .35, rawTexelStep);
-  return TileSelection(true, slot, tileUv, dx, dy, weight, mag, usedFallback);
+  return TileSelection(true, slot, level, tileUv, dx, dy, weight, mag, usedFallback);
 }
 
 fn selectPlanetTile(entry: vec4u, cell: vec2i, tileCoord: vec2f, uvDx: vec2f, uvDy: vec2f, cosLat: f32) -> TileSelection {
   if (entry.r >= 255u) {
-    return TileSelection(false, 0u, vec2f(0.), vec2f(0.), vec2f(0.), 0., 0., false);
+    return TileSelection(false, 0u, 0u, vec2f(0.), vec2f(0.), vec2f(0.), 0., 0., false);
   }
   let innerScale = VIRTUAL_TILE_INNER / VIRTUAL_TILE_SIZE;
   let baseGrid = vec2f(PLANET_TILE_BASE_COLS, PLANET_TILE_BASE_ROWS);
@@ -283,7 +284,6 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
   if (u.tilesReady > .001) {
     let tileCoord = vec2f(fract(uv.x), clamp(uv.y, 0., .999999));
     let cosLat = max(abs(cos((.5 - uv.y) * PLANET_PI)), .01);
-    let latDeg = abs(.5 - uv.y) * 180.;
     let pageDims = vec2f(textureDimensions(tilePage));
     let halfH = pageDims.y * .5;
     let albCell = vec2i(clamp(floor(tileCoord * vec2f(pageDims.x, halfH)), vec2f(0.), vec2f(pageDims.x - 1., halfH - 1.)));
@@ -292,7 +292,8 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
     if (albSel.valid) {
       let fade = planetSlotFade(albSel.slot);
       let childAlb = samplePlanetAlbedo(albSel, true);
-      let childCoarse = textureSampleLevel(tilePool, tileSampler, albSel.tileUv, i32(albSel.slot), 2.).r;
+      let childCoarseMip = clamp(f32(albSel.level) + 1., 1.5, 3.5);
+      let childCoarse = textureSampleLevel(tilePool, tileSampler, albSel.tileUv, i32(albSel.slot), childCoarseMip).r;
       if (fade >= .999) {
         tileWeight = albSel.weight * u.tilesReady;
         tileAlbedo = childAlb;
@@ -302,7 +303,8 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
         if (pSel.valid) {
           let pFade = planetSlotFade(albEntry.b);
           let parentAlb = samplePlanetAlbedo(pSel, false);
-          let parentCoarse = textureSampleLevel(tilePool, tileSampler, pSel.tileUv, i32(pSel.slot), 2.).r;
+          let parentCoarseMip = clamp(f32(pSel.level) + 1., 1.5, 3.5);
+          let parentCoarse = textureSampleLevel(tilePool, tileSampler, pSel.tileUv, i32(pSel.slot), parentCoarseMip).r;
           let pw = pSel.weight * pFade;
           let cw = albSel.weight;
           let outW = mix(pw, cw, fade);
@@ -325,10 +327,8 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
     let normEntry = textureLoad(tilePage, albCell + vec2i(0, i32(halfH)), 0);
     let normSel = selectPlanetTile(normEntry, albCell, tileCoord, s.uvDx, s.uvDy, cosLat);
     if (normSel.valid) {
-      // Moon SLDEM2015 high-res DEM ends at +-60 deg; fade out cleanly before the band edge
-      // so legacy gutter-extruded +-60..75 deg packs never paint meridional stripes.
-      let demBandFade = select(1. - smoothstep(58.5, 59.85, latDeg), 1., u.bodyKind > .5);
-      let polarSafe = smoothstep(.04, .14, length(p.xz)) * demBandFade;
+      // Fade equirectangular tangent-frame normals only inside +-86..88.6 deg right at the pole singularity.
+      let polarSafe = smoothstep(.025, .07, length(p.xz));
       if (polarSafe > .001) {
         let nFade = planetSlotFade(96u + normSel.slot);
         let nSample = textureSampleGrad(
@@ -462,20 +462,17 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
     surfaceLinear = albedoSample.rgb;
   }
   if (tileWeight > .001) {
-    // Fuse high-frequency 100m ECV3 detail into the photometrically equalized 8K base albedo via a
-    // mip-2 local-mean ratio (4px window fits inside the 2px tile gutter -> zero tile-boundary seams
-    // AND cancels orbital pushframe swath brightness steps in LRO WAC / THEMIS mosaics).
+    // Fuse 100m ECV3 detail into the photometrically equalized 8K base albedo using a level-matched
+    // coarse mip (L0->1.5 .. L3->3.5, tracking the ~1.5 km 8K base scale across LOD transitions)
+    // so mid-frequency ejecta/mare edges stay crisp while orbital pushframe swath steps cancel out.
     let tileCoarse = tileCoarseLuma;
     if (isMars) {
-      let latDeg = abs(.5 - uv.y) * 180.;
-      let marsBandFade = 1. - smoothstep(61., 64.5, latDeg);
-      let wMars = tileWeight * marsBandFade;
       let detailRatio = clamp((tileAlbedo.r + .06) / (tileCoarse + .06), .45, 1.90);
-      let marsDetailed = surfaceLinear * pow(detailRatio, 1.35);
-      surfaceLinear = mix(surfaceLinear, marsDetailed, wMars);
+      let marsDetailed = surfaceLinear * pow(detailRatio, 1.30);
+      surfaceLinear = mix(surfaceLinear, marsDetailed, tileWeight);
     } else {
       let detailRatio = clamp((tileAlbedo.r + .08) / (tileCoarse + .08), .45, 1.95);
-      let moonDetailed = surfaceLinear * pow(detailRatio, 1.45);
+      let moonDetailed = surfaceLinear * pow(detailRatio, 1.35);
       surfaceLinear = mix(surfaceLinear, moonDetailed, tileWeight);
     }
   }
