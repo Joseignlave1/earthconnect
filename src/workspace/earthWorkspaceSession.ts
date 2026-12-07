@@ -9,7 +9,7 @@ import {
 import { ScoreShaderError } from '../earth-score/custom-shader.ts'
 import { friendlyApiError } from '../earthIndexApi.ts'
 import type { BodyId } from '../explorerData.ts'
-import type { ScoreSite } from '../shader-test/computed-score-layout.ts'
+import { topScoreSites, type ScoreSite } from '../shader-test/computed-score-layout.ts'
 import type { ScoreDistribution } from '../shader-test/score-style.ts'
 import { SurfaceRenderer } from '../shader-test/renderer.ts'
 import { scoreManifestUrl, type WorkspaceAssets } from './workspaceAssets.ts'
@@ -18,6 +18,7 @@ import { SolarScene } from './solarScene.ts'
 import { coordinatesValid, pointKey } from './planetaryPointCache.ts'
 import { createEarthWorkspaceResources, type EarthWorkspaceResources } from './earthWorkspaceResources.ts'
 import type { PlanetaryCall } from './planetaryShaderAnalysis.ts'
+import type { ResultsExportSnapshot } from './resultsExport.ts'
 import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 
 export type Reference = { body: BodyId; latitude: number; longitude: number }
@@ -74,6 +75,7 @@ export type WorkspaceState = {
   shaderPartial: boolean
   shaderDiagnostics: ScoreShaderError['diagnostics']
   shaderSource: string | null
+  exportSnapshot: ResultsExportSnapshot | null
 }
 
 const coordinate = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 })
@@ -452,7 +454,16 @@ export class EarthWorkspaceSession implements Commands {
       const partial = Boolean(points?.samples.some(point => point.partial))
       this.shownJob = job
       this.shown = { source: job.source, distribution: lease.data.distribution, partial }
-      this.update({ shaderActive: true, shaderPartial: partial, status: '' })
+      const dataset = this.assets.scoreDataset
+      const { layout, peaks } = lease.data.computed
+      this.update({
+        shaderActive: true,
+        shaderPartial: partial,
+        status: '',
+        exportSnapshot: dataset
+          ? { source: job.source, dataset, sites: topScoreSites(layout, peaks, peaks.length), points }
+          : null,
+      })
       settlement = { source: job.source, status: 'ok', partial }
     } catch (error) {
       if (!signal.aborted) settlement = this.reportRunError(job, error)

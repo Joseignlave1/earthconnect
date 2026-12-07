@@ -341,8 +341,12 @@
   white-space: nowrap;
 }
 
-.shared-sky .sky-map .sky-preview-footer button:hover {
+.shared-sky .sky-map .sky-preview-footer button:hover:not(:disabled) {
   background: var(--vscode-toolbar-hoverBackground, #272727);
+}
+
+.shared-sky .sky-map .sky-preview-footer button:disabled {
+  color: var(--vscode-disabledForeground, #808080);
 }
 
 .shared-sky .sky-map .sky-preview-footer button:focus-visible {
@@ -408,6 +412,10 @@
   position: fixed;
   inset: auto;
   margin: 0;
+}
+
+.sky-point-menu,
+.sky-export-menu {
   padding: 4px;
   max-width: calc(100vw - 8px);
   border: 1px solid var(--vscode-menu-border, #353535);
@@ -422,6 +430,23 @@
 
 .sky-point-menu:popover-open {
   display: grid;
+}
+
+.sky-export-positioner {
+  z-index: 100;
+}
+
+.sky-export-menu [role="menuitem"] {
+  min-height: 24px;
+  min-width: 72px;
+  padding: 3px 9px;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.sky-export-menu [data-highlighted] {
+  background: var(--vscode-menu-selectionBackground, #272727);
+  color: var(--vscode-menu-selectionForeground, #fff);
 }
 
 .shared-sky .sky-map .sky-point-menu button,

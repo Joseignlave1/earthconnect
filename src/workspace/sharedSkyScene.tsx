@@ -18,6 +18,7 @@ import type { PreviewControl } from './assistantToolHost.ts'
 import { usePreviewControl } from './usePreviewControl.ts'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources'
 import { formatPointCall, type PlanetaryCoordinates } from './planetaryPointCache.ts'
+import { ExportResults } from './ExportResults.tsx'
 import {
   createShaderPreviewQueue,
   findShaderLocation,
@@ -488,6 +489,8 @@ function ScenePreviewFooter({
   engine,
   projection,
   project,
+  fileId,
+  source,
   status: { progress, partial, shaderError, error, retry },
 }: {
   pointPicker: ReactNode
@@ -495,6 +498,8 @@ function ScenePreviewFooter({
   engine: SceneEngine
   projection: Projection
   project: (projection: Projection) => void
+  fileId?: string
+  source: string
   status: SceneStatus
 }) {
   const showEarthTools = earth && engine.ready
@@ -525,6 +530,7 @@ function ScenePreviewFooter({
           </span>
         </div>
       )}
+      {fileId && <ExportResults fileId={fileId} snapshot={engine.exportSnapshot} source={source} busy={engine.busy} />}
       {earth && engine.inspection && (
         <SceneInspection inspection={engine.inspection} shaderActive={engine.shaderActive} footer />
       )}
@@ -651,6 +657,8 @@ export function SkyScene(props: SkySceneProps) {
           engine={engine}
           projection={projection}
           project={project}
+          fileId={fileId}
+          source={props.assembled.source}
           status={status}
         />
       )}

@@ -17,6 +17,7 @@ const initial: WorkspaceState = {
   shaderPartial: false,
   shaderDiagnostics: [],
   shaderSource: null,
+  exportSnapshot: null,
 }
 const defaultInitialView = { latitude: 36, longitude: 95 }
 
