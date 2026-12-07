@@ -2,11 +2,13 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { zstdDecompressSync } from 'node:zlib'
 import { buildEarthQuery, freezePlanetaryShaderPoint, type PlanetaryShaderSample } from '../../src/earth-score/index.ts'
 import {
   lowerPlanetaryCalls,
   packPlanetaryShaderPoints,
+  PLANET_NO_DATA,
   planetShaderBytes,
 } from '../../src/earth-score/planetShaderSchema.ts'
 import {
@@ -17,9 +19,11 @@ import {
   ScoreShaderError,
 } from '../../src/earth-score/custom-shader.ts'
 import { createLayout, createScoreGeometry, GRID_WIDTH } from '../../src/earth-score/layout.ts'
+import { topScoreSites } from '../../src/shader-test/computed-score-layout.ts'
 import { parseManifest } from '../../src/earth-score/manifest.ts'
 import { createQueryShaderSource, resolveEarthQuery, type EarthQueryCriterion } from '../../src/earth-score/query.ts'
-import { createLookup } from '../../src/earth-score/scoring.ts'
+import { createLookup, SCORE_MISSING } from '../../src/earth-score/scoring.ts'
+import { parseGeographicRegion, type GeographicRegion } from '../../src/workspace/geographicRegion.ts'
 
 const world = new URL('../../compute-data/world/', import.meta.url)
 const data = JSON.parse(await readFile(new URL('manifest.json', world), 'utf8'))
@@ -70,9 +74,10 @@ test('shader spatial lookup retains absolute tile origins and exact Earth paddin
   assert.equal(words[row + 2], 4441)
   const layout = createLayout(manifest)
   assert.equal(layout.addressOf('h02v06', 71 * 278 + 6)?.center, null)
-  const adjacent = layout.addressOf('h02v06', 71 * 278 + 7)!
-  assert(Math.abs(adjacent.center!.longitude + 179.959474707) < 0.000001)
-  assert.equal(layout.addressAt(adjacent.center!.longitude, adjacent.center!.latitude)?.address, adjacent.address)
+  const adjacent = layout.addressOf('h02v06', 71 * 278 + 7)
+  assert.ok(adjacent?.center)
+  assert.equal(adjacent.center.longitude, Math.fround((7 + 2 * 278 + 0.5 - GRID_WIDTH / 2) * floats[row + 1]))
+  assert.equal(layout.addressAt(adjacent.center.longitude, adjacent.center.latitude)?.address, adjacent.address)
 })
 
 test('rejects corrupt manifest layout before allocating GPU resources', () => {
@@ -261,6 +266,94 @@ test('the score wrapper owns GPU resource bindings', () => {
       return true
     },
   )
+})
+
+const constantScore = 'fn score(cell: EarthCell) -> f32 { return 1.0; }'
+
+function geographicPredicate(region: GeographicRegion) {
+  const { code } = prepareScoreShader(constantScore, manifest, undefined, undefined, region)
+  const expression = code.match(/\blet inside = ([^;]+);/)?.[1]
+  assert.ok(expression)
+  return (latitude: number, longitude: number) =>
+    runInNewContext(expression, { latitude, longitude, has_data: (value: number) => value > PLANET_NO_DATA })
+}
+
+test('geographic bounds validate finite coordinates, ordering and nonzero spans', () => {
+  const draft = { south: ' -90 ', north: '+90', west: '-180', east: '180' }
+  assert.deepEqual(parseGeographicRegion(draft), { region: { south: -90, north: 90, west: -180, east: 180 } })
+  assert.deepEqual(parseGeographicRegion({ ...draft, west: '160', east: '-160' }), {
+    region: { south: -90, north: 90, west: 160, east: -160 },
+  })
+  for (const south of ['', 'NaN', 'Infinity', '0xff', '-90.01', '91']) {
+    assert.equal(parseGeographicRegion({ ...draft, south }).field, 'south')
+  }
+  assert.equal(parseGeographicRegion({ ...draft, south: '80', north: '70' }).field, 'north')
+  assert.equal(parseGeographicRegion({ ...draft, north: '-90' }).field, 'north')
+  assert.equal(parseGeographicRegion({ ...draft, west: '-181' }).field, 'west')
+  assert.equal(parseGeographicRegion({ ...draft, east: '181' }).field, 'east')
+  assert.equal(parseGeographicRegion({ ...draft, west: '0', east: '0' }).field, 'east')
+  assert.equal(parseGeographicRegion({ ...draft, west: '180', east: '-180' }).field, 'east')
+})
+
+test('geographic score predicates include edges, exclude padding and support crossing the antimeridian', () => {
+  const ordinary = geographicPredicate({ south: -20, north: 20, west: -5, east: 15 })
+  assert.equal(ordinary(-20, -5), true)
+  assert.equal(ordinary(20, 15), true)
+  assert.equal(ordinary(-20.25, 0), false)
+  assert.equal(ordinary(20.25, 0), false)
+  assert.equal(ordinary(0, -5.25), false)
+  assert.equal(ordinary(0, 15.25), false)
+
+  const crossing = geographicPredicate({ south: -20, north: 20, west: 160, east: -160 })
+  for (const longitude of [160, 170, 180, -180, -170, -160]) assert.equal(crossing(0, longitude), true)
+  for (const longitude of [0, 159.75, -159.75, PLANET_NO_DATA]) assert.equal(crossing(0, longitude), false)
+  assert.equal(crossing(21, 180), false)
+  assert.equal(crossing(PLANET_NO_DATA, 180), false)
+
+  const wholeEarth = geographicPredicate({ south: -90, north: 90, west: -180, east: 180 })
+  assert.equal(wholeEarth(-90, -180), true)
+  assert.equal(wholeEarth(90, 180), true)
+
+  const fractional = geographicPredicate({ south: -20, north: 20, west: 10.0000001, east: 11.9999999 })
+  assert.equal(fractional(0, 10), false)
+  assert.equal(fractional(0, 11), true)
+  assert.equal(fractional(0, 12), false)
+})
+
+test('scoring and ranked longitude agree at cell 11855409, including inclusive and sub-f32 bounds', () => {
+  const layout = createLayout(manifest)
+  const address = 11855409
+  const [site] = topScoreSites(layout, [{ address, code: 100 }], 1)
+  const { latitude, longitude } = site
+  assert.equal(longitude, -56.00079345703125)
+  for (const west of [-56.0007935, longitude, longitude + 1e-9]) {
+    const region = { west, east: 0, south: -90, north: 90 }
+    assert.equal(geographicPredicate(region)(latitude, longitude), longitude >= west)
+  }
+})
+
+test('the engine masks at the call site and preserves declarations, callers, diagnostics and planetary offsets', () => {
+  const call = 'moon_point(10.0, 20.0)'
+  const source = `fn helper(c: EarthCell) -> f32 { return score(c); }
+@must_use fn score(c: EarthCell) -> f32 {
+  let point = ${call};
+  return select(0.0, 1.0, point.sampled);
+}`
+  const points = {
+    samples: [{ body: 'moon' as const, latitude: 10, longitude: 20, measurements: [] }],
+    calls: [{ body: 'moon' as const, offset: source.indexOf(call), length: call.length, slot: 0 }],
+  }
+  const region = { south: -15, north: 30, west: 160, east: -160 }
+  const global = prepareScoreShader(source, manifest, points)
+  const restricted = prepareScoreShader(source, manifest, points, undefined, region)
+  assert.equal(restricted.code.slice(0, source.length), global.code.slice(0, source.length))
+  assert.equal(restricted.code.indexOf('p000000000(10.0, 20.0)'), source.indexOf(call))
+  assert.ok(restricted.code.startsWith(source.slice(0, source.indexOf(call))))
+  assert.deepEqual(restricted.scoreLocation, { line: 2, column: 14, length: 5 })
+  assert.match(restricted.code.split('\n')[restricted.callLine - 1], /let result: f32 = score\(cell\);/)
+  const guard = `if (!inside) { return ${SCORE_MISSING}u; }`
+  assert.ok(restricted.code.indexOf(guard) > restricted.code.indexOf('let result: f32 = score(cell);'))
+  assert.doesNotMatch(global.code, /let inside =/)
 })
 
 test('float32 physical fields retain the exact encoded measurement for generated queries', () => {

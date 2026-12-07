@@ -1,4 +1,4 @@
-import { EARTH_CELL_FIELDS } from '../../earth-score/custom-shader.ts'
+import { EARTH_CELL_FIELDS, type GeographicRegion } from '../../earth-score/custom-shader.ts'
 import { PLANET_SHADER_FIELD_GROUPS } from '../../earth-score/planetShaderSchema.ts'
 import type { TextEdit } from './patch.ts'
 
@@ -92,7 +92,8 @@ export type FileInfo = {
   version: string
 }
 export type FileSource = { id: string; name: string; version: string; source: string; truncated: boolean }
-export type ScoreSummary = {
+type RunScope = { runId: number; region: GeographicRegion | null }
+export type ScoreSummary = Partial<RunScope> & {
   fileId: string
   sourceVersion: string
   validCells: number
@@ -162,7 +163,7 @@ export type ToolOutputMap = {
   delete_shader: { fileId: string; name: string }
   run_shader: RunOutcome
   get_score_summary: ScoreSummary
-  rank_regions: Truncation & { fileId: string; sites: (ScoredSite & { rank: number })[] }
+  rank_regions: Truncation & Partial<RunScope> & { fileId: string; sites: (ScoredSite & { rank: number })[] }
   inspect_cell: InspectedCell
   sample_planetary_point: SampledPoint
   focus_body: { body: FocusBody }
@@ -187,9 +188,10 @@ export interface AssistantToolHost {
   deleteFile?(fileId: string): boolean
   openFile(fileId: string): void
   runShader(fileId: string, signal: AbortSignal): Promise<RunOutcome>
-  cancelRun(fileId: string): boolean
+  /** A timeout supplies the signal of the request it intends to cancel. */
+  cancelRun(fileId: string, requestSignal?: AbortSignal): boolean
   lastSummary(fileId: string): ScoreSummary | undefined
-  topSites?(fileId: string, limit: number): ScoredSite[] | undefined
+  topSites?(fileId: string, limit: number): ScoredSite[] | (RunScope & { sites: ScoredSite[] }) | undefined
   /** With fileId, score is that file's preview score at the cell; otherwise null. */
   readCell?(
     latitude: number,

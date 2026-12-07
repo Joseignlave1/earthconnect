@@ -2,6 +2,7 @@ import type { DBSchema, IDBPTransaction } from 'idb'
 import { comparisonExamples } from './comparisonExamples.ts'
 import { helloWorldExample } from './helloWorldExample.ts'
 import { createCachedWorkspaceDatabase } from './openWorkspaceDatabase.ts'
+import { sameGeographicRegion, type GeographicRegion } from './geographicRegion.ts'
 
 const examples = [...comparisonExamples, helloWorldExample]
 
@@ -413,19 +414,27 @@ export type ShaderPreviewRun = { id: number }
 
 export function createShaderPreviewQueue() {
   let launchedSource: string | undefined
+  let launchedRegion: GeographicRegion | null = null
   let seenRun: number | undefined
   let interrupted = false
 
-  return (source: string, run: ShaderPreviewRun | undefined, visible: boolean, busy: boolean) => {
+  return (
+    source: string,
+    run: ShaderPreviewRun | undefined,
+    visible: boolean,
+    busy: boolean,
+    region: GeographicRegion | null = null,
+  ) => {
     if (!visible) {
       interrupted ||= busy
       return { cancel: busy }
     }
     const forced = run && run.id !== seenRun
     seenRun = run?.id
-    if (!forced && !interrupted && launchedSource === source) return {}
+    if (!forced && !interrupted && launchedSource === source && sameGeographicRegion(launchedRegion, region)) return {}
     interrupted = false
     launchedSource = source
+    launchedRegion = region
     return { source }
   }
 }

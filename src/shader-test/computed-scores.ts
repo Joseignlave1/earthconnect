@@ -1,7 +1,7 @@
 import { ignoreRejection } from '../bestEffort.ts'
 import { raceAbort } from '../earth-score/abort.ts'
 import { checkedGpu } from '../earth-score/gpu.ts'
-import type { EarthScore, PackedEarthScore, PackedScoreProgram, PlanetaryShaderData } from '../earth-score/index.ts'
+import type { EarthScore, PackedEarthScore, PackedScoreProgram, ShaderOptions } from '../earth-score/index.ts'
 import { GRID_COLS, GRID_ROWS, parseSiteKey, type ScoreLayout } from '../earth-score/layout.ts'
 import { WORKGROUP_SIZE } from '../earth-score/manifest.ts'
 import {
@@ -630,14 +630,14 @@ export async function prepareFusedComputedScores(
   earth: PackedEarthScore,
   source: string,
   { bankSize, bankCount }: { bankSize: number; bankCount: number },
-  { signal, points }: { signal?: AbortSignal; points?: PlanetaryShaderData } = {},
+  { signal, points, region }: ShaderOptions = {},
 ): Promise<ComputedMap> {
   signal?.throwIfAborted()
   const config = { bankSize, bankCount, sites: earth.layout.sites.length }
   const layout = packedScoreMapLayout(earth.layout, config)
   return earth.dispatchPackedShader(
     source,
-    { wgsl: publicationWgsl, bindings: packedBindings(device), signal, points },
+    { wgsl: publicationWgsl, bindings: packedBindings(device), signal, points, region },
     program =>
       publishScoreMap(
         device,

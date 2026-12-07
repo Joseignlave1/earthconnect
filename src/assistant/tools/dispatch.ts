@@ -112,7 +112,7 @@ async function runShader({ fileId }: ToolInput<'run_shader'>, context: Context):
     outcome = await raceAbort(context.host.runShader(fileId, signal), signal)
   } catch (error) {
     if (timeout.aborted && !context.signal.aborted) {
-      context.host.cancelRun(fileId)
+      context.host.cancelRun(fileId, signal)
       throw new ToolFailure(
         'TIMEOUT',
         `The run exceeded ${TOOL_LIMITS.runTimeoutMs / 1000} seconds and was cancelled. Simplify the shader and retry deliberately.`,
@@ -224,10 +224,12 @@ const handlers: Handlers = {
       )
     }
     requireFile(context, fileId)
-    const sites = context.host.topSites(fileId, limit)
-    if (!sites) throw new ToolFailure('NO_RESULT', `${fileId} has no successful run yet. Call run_shader first.`)
+    const ranking = context.host.topSites(fileId, limit)
+    if (!ranking) throw new ToolFailure('NO_RESULT', `${fileId} has no successful run yet. Call run_shader first.`)
+    const { sites, ...scope } = Array.isArray(ranking) ? { sites: ranking } : ranking
     return {
       fileId,
+      ...scope,
       sites: sites
         .slice(0, limit)
         .map((site, index) => ({ rank: index + 1, ...coordinates(site), score: score(site.score) })),

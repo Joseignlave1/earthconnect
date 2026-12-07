@@ -40,18 +40,33 @@ class FakePreview implements PreviewControl {
   shown: ShownResult | null = null
   readonly listeners = new Set<(settlement: RunSettlement) => void>()
   readonly log: string[] = []
-  runningSource = () => this.running
+  runId = 0
+  region: ShownResult['region'] = null
+  runStatus = () => ({ source: this.running, lastRunId: this.runId })
+  start(source: string, region: ShownResult['region'] = null) {
+    this.running = source
+    this.region = region
+    return ++this.runId
+  }
   onRunSettled(listener: (settlement: RunSettlement) => void) {
     this.listeners.add(listener)
     return () => {
       this.listeners.delete(listener)
     }
   }
-  settle(settlement: RunSettlement) {
+  settle(
+    outcome:
+      | Omit<Extract<RunSettlement, { status: 'ok' }>, 'runId' | 'region'>
+      | Omit<Extract<RunSettlement, { status: 'error' }>, 'runId' | 'region'>
+      | Omit<Extract<RunSettlement, { status: 'cancelled' }>, 'runId' | 'region'>,
+  ) {
+    const settlement = { ...outcome, runId: this.runId, region: this.region }
     this.running = null
     if (settlement.status === 'ok')
       this.shown = {
         source: settlement.source,
+        runId: settlement.runId,
+        region: settlement.region,
         distribution: distribution({ 0: 2, 32767: 1, 65534: 1 }),
         partial: settlement.partial,
       }
@@ -64,7 +79,7 @@ class FakePreview implements PreviewControl {
   }
   shownResult = () => this.shown
   topSites = (limit: number) =>
-    this.shown && { source: this.shown.source, sites: [{ latitude: 1, longitude: 2, score: 1 }].slice(0, limit) }
+    this.shown && { ...this.shown, sites: [{ latitude: 1, longitude: 2, score: 1 }].slice(0, limit) }
   scoreAt = async () => 0.5
   readCellAt = async (latitude: number) =>
     latitude > 80 ? null : { center: { latitude: 1.0004, longitude: 2 }, values: { slope_mean_deg: 2.5 } as never }
@@ -119,7 +134,7 @@ function workspace() {
     runPreview(previewId) {
       runs.push(previewId)
       const preview = previews.get(previewId)
-      if (preview) preview.running = program(previewId)
+      preview?.start(program(previewId))
     },
     readPoint: async () => ({ measurements: [], partial: true }),
   }
@@ -140,6 +155,8 @@ test('a run opens the preview, starts it once, and reports the executed file ver
   assert.equal(result.data.partialPlanetaryData, true)
   assert.deepEqual(result.data.summary, {
     fileId: 'helper',
+    runId: 1,
+    region: null,
     sourceVersion: version,
     validCells: 4,
     best: 1,
@@ -164,14 +181,14 @@ test('runs join an automatic preview of the same source and report BUSY for anot
   const preview = new FakePreview()
   previews.set('score', preview)
   visible.add('score')
-  preview.running = program('score')
+  preview.start(program('score'))
   const joined = dispatchTool(host, 'run_shader', { fileId: 'score' })
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(runs, [])
   preview.settle({ source: program('score'), status: 'ok', partial: false })
   assert.ok((await joined).ok)
 
-  preview.running = 'an older edit'
+  preview.start('an older edit')
   const busy = await dispatchTool(host, 'run_shader', { fileId: 'score' })
   assert.equal(!busy.ok && busy.error.code, 'BUSY')
   assert.deepEqual(await dispatchTool(host, 'cancel_run', { fileId: 'score' }), { ok: true, data: { cancelled: true } })
@@ -250,12 +267,13 @@ test('summaries, sites, and cells come from the file preview; view tools need on
   visible.add('alt')
   const none = await dispatchTool(host, 'get_score_summary', { fileId: 'alt' })
   assert.equal(!none.ok && none.error.code, 'NO_RESULT')
+  preview.start(program('alt'))
   preview.settle({ source: program('alt'), status: 'ok', partial: false })
   const summary = await dispatchTool(host, 'get_score_summary', { fileId: 'alt' })
   assert.ok(summary.ok && summary.data.validCells === 4)
   assert.deepEqual(await dispatchTool(host, 'rank_regions', { fileId: 'alt', limit: 3 }), {
     ok: true,
-    data: { fileId: 'alt', sites: [{ rank: 1, latitude: 1, longitude: 2, score: 1 }] },
+    data: { fileId: 'alt', runId: 1, region: null, sites: [{ rank: 1, latitude: 1, longitude: 2, score: 1 }] },
   })
   // The score module has no preview, so its sites are not available yet.
   const missing = await dispatchTool(host, 'rank_regions', { fileId: 'score' })
@@ -347,4 +365,46 @@ test('delete_shader removes custom files and refuses built-in or missing files',
     project().files.some(file => file.id === 'alt'),
     false,
   )
+})
+
+test('a same-source replacement joins by run ID and publishes its region, even with no ranked sites', async () => {
+  const { host, previews, visible, program, runs } = workspace()
+  const preview = new FakePreview()
+  previews.set('score', preview)
+  visible.add('score')
+  const source = program('score')
+  const previous = preview.start(source)
+  const region = { south: -10, north: 10, west: 160, east: -160 }
+  const runId = preview.start(source, region)
+  const joined = dispatchTool(host, 'run_shader', { fileId: 'score' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(runs, [])
+  for (const listener of preview.listeners) listener({ source, runId: previous, region: null, status: 'cancelled' })
+  assert.equal(preview.listeners.size, 1)
+  preview.settle({ source, status: 'ok', partial: false })
+  const result = await joined
+  assert.ok(result.ok && result.data.status === 'ok')
+  assert.equal(result.data.summary.runId, runId)
+  assert.deepEqual(result.data.summary.region, region)
+  preview.topSites = () => preview.shown && { ...preview.shown, sites: [] }
+  assert.deepEqual(await dispatchTool(host, 'rank_regions', { fileId: 'score' }), {
+    ok: true,
+    data: { fileId: 'score', runId, region, sites: [] },
+  })
+})
+
+test('aborting a joined run cannot cancel its same-source successor', async () => {
+  const { host, previews, visible, program } = workspace()
+  const preview = new FakePreview()
+  previews.set('score', preview)
+  visible.add('score')
+  const source = program('score')
+  preview.start(source)
+  const controller = new AbortController()
+  const joined = dispatchTool(host, 'run_shader', { fileId: 'score' }, controller.signal)
+  await new Promise(resolve => setImmediate(resolve))
+  preview.start(source, { south: 10, north: 20, west: 30, east: 40 })
+  controller.abort()
+  assert.equal((await joined).ok, false)
+  assert.equal(preview.running, source)
 })

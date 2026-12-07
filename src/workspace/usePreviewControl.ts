@@ -28,7 +28,7 @@ export function usePreviewControl(
     if (!onControl) return
     const scene = () => latest.current
     onControl({
-      runningSource: () => scene().engine.runningSource(),
+      runStatus: () => scene().engine.runStatus(),
       onRunSettled: listener => scene().engine.onRunSettled(listener),
       cancel: () => scene().engine.cancelShader(),
       shownResult: () => scene().engine.shownResult(),

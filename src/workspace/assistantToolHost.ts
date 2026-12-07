@@ -16,7 +16,7 @@ import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
 import { planetaryShaderMeasurements, type PlanetaryShaderMeasurement } from '../earth-score/planetShaderSchema.ts'
 import type { ScoreDistribution } from '../shader-test/score-style.ts'
 import { comparisonExamples } from './comparisonExamples.ts'
-import type { CellReading, RunSettlement, ShownResult, TopSites } from './earthWorkspaceSession.ts'
+import type { CellReading, RunSettlement, RunStatus, ShownResult, TopSites } from './earthWorkspaceSession.ts'
 import { helloWorldExample } from './helloWorldExample.ts'
 import { formatPointCall } from './planetaryPointCache.ts'
 import {
@@ -32,7 +32,7 @@ import {
 
 /** What one mounted preview exposes to the assistant; it mirrors the preview's own controls. */
 export type PreviewControl = {
-  runningSource(): string | null
+  runStatus(): RunStatus
   onRunSettled(listener: (settlement: RunSettlement) => void): () => void
   cancel(): boolean
   shownResult(): ShownResult | null
@@ -79,12 +79,18 @@ function fileKind(file: ShaderFile): FileKind | 'example' {
 }
 
 /** Engine semantics: quantiles include zero scores; an empty map reports zeros. */
-export function summarizeScores(fileId: string, version: string, distribution: ScoreDistribution): ScoreSummary {
+export function summarizeScores(
+  fileId: string,
+  version: string,
+  distribution: ScoreDistribution,
+  scope?: Pick<ShownResult, 'region' | 'runId'>,
+): ScoreSummary {
   const empty = !distribution.valid
   const quantile = (fraction: number) => (empty ? 0 : distribution.quantile(-1, fraction))
   return {
     fileId,
     sourceVersion: version,
+    ...(scope && { runId: scope.runId, region: scope.region }),
     validCells: distribution.valid,
     best: empty ? 0 : distribution.best,
     quantiles: { p50: quantile(0.5), p90: quantile(0.9), p99: quantile(0.99), p999: quantile(0.999) },
@@ -123,7 +129,7 @@ export function mapDiagnostics(
   })
 }
 
-function settlementOf(control: PreviewControl, source: string, signal: AbortSignal) {
+function settlementOf(control: PreviewControl, runId: number, signal: AbortSignal) {
   return new Promise<RunSettlement>((resolve, reject) => {
     const abort = () => {
       stop()
@@ -131,7 +137,7 @@ function settlementOf(control: PreviewControl, source: string, signal: AbortSign
       reject(signal.reason)
     }
     const stop = control.onRunSettled(settlement => {
-      if (settlement.source !== source) return
+      if (settlement.runId !== runId) return
       stop()
       signal.removeEventListener('abort', abort)
       resolve(settlement)
@@ -149,6 +155,7 @@ export class WorkspaceToolHost implements AssistantToolHost {
   // Assembled module source -> file versions, so summaries report the executed file content.
   private readonly history = new Map<string, ReadonlyMap<string, string>>()
 
+  private readonly requests = new WeakMap<AbortSignal, { control: PreviewControl; runId: number }>()
   private readonly deps: WorkspaceToolDeps
 
   constructor(deps: WorkspaceToolDeps) {
@@ -260,26 +267,36 @@ export class WorkspaceToolHost implements AssistantToolHost {
     const program = this.moduleProgram(all, fileId)
     const version = sourceVersion(file.source)
     const preview = await this.openPreview(fileId, signal)
-    const running = preview.control.runningSource()
+    signal.throwIfAborted()
+    const { source: running, lastRunId } = preview.control.runStatus()
     if (running !== null && running !== program.source) {
       throw new ToolFailure(
         'BUSY',
         'The preview is running a different version of this shader. Wait for it to finish, or call cancel_run first.',
       )
     }
-    const settled = settlementOf(preview.control, program.source, signal)
+    const runId = running === null ? lastRunId + 1 : lastRunId
+    this.requests.set(signal, { control: preview.control, runId })
+    const settled = settlementOf(preview.control, runId, signal)
     // An automatic preview of the same source may already be running; await it instead of restarting.
     if (running === null) this.deps.runPreview(preview.id)
     try {
       const settlement = await settled
+      if (settlement.source !== program.source) throw new ToolFailure('CANCELLED', 'The requested shader was replaced.')
       return runOutcome(settlement, { fileId, version, control: preview.control }, { all, file, program })
     } catch (error) {
-      if (signal.aborted && preview.control.runningSource() === program.source) preview.control.cancel()
+      if (signal.aborted) this.cancelRun(fileId, signal)
       throw error
+    } finally {
+      this.requests.delete(signal)
     }
   }
 
-  cancelRun(fileId: string) {
+  cancelRun(fileId: string, requestSignal?: AbortSignal) {
+    if (requestSignal) {
+      const request = this.requests.get(requestSignal)
+      return request && request.control.runStatus().lastRunId === request.runId ? request.control.cancel() : false
+    }
     return this.previewFor(fileId)?.control.cancel() ?? false
   }
 
@@ -295,11 +312,12 @@ export class WorkspaceToolHost implements AssistantToolHost {
   lastSummary(fileId: string) {
     const shown = this.previewFor(fileId)?.control.shownResult()
     const version = shown && this.shownVersion(fileId, shown)
-    return shown && version ? summarizeScores(fileId, version, shown.distribution) : undefined
+    return shown && version ? summarizeScores(fileId, version, shown.distribution, shown) : undefined
   }
 
   topSites(fileId: string, limit: number) {
-    return this.previewFor(fileId)?.control.topSites(limit)?.sites
+    const ranking = this.previewFor(fileId)?.control.topSites(limit)
+    return ranking ? { runId: ranking.runId, region: ranking.region, sites: ranking.sites } : undefined
   }
 
   async readCell(
@@ -379,7 +397,7 @@ function runOutcome(
   }
   if (settlement.status === 'ok') {
     const shown = run.control.shownResult()
-    if (!shown || shown.source !== settlement.source) {
+    if (!shown || shown.runId !== settlement.runId) {
       throw new ToolFailure('CANCELLED', 'A newer run replaced this result. Run the shader again if needed.')
     }
     return {
@@ -387,7 +405,7 @@ function runOutcome(
       status: 'ok',
       diagnostics: [],
       partialPlanetaryData: settlement.partial,
-      summary: summarizeScores(run.fileId, run.version, shown.distribution),
+      summary: summarizeScores(run.fileId, run.version, shown.distribution, shown),
     }
   }
   if (settlement.failure === 'sample') {

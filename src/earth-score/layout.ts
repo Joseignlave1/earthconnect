@@ -115,7 +115,11 @@ export function createLayout(manifest: ScoreManifest) {
     const origin = tileOrigin(siteKey)
     const { latitude, longitudePerColumn, validHalfWidth } = gridRow(origin.y + y)
     const offset = origin.x + x + 0.5 - GRID_WIDTH / 2
-    const center = Math.abs(offset) < validHalfWidth ? { latitude, longitude: offset * longitudePerColumn } : null
+    // Match the f32 row geometry and multiply used by EarthCell in the score shader.
+    const center =
+      Math.abs(offset) < validHalfWidth
+        ? { latitude: Math.fround(latitude), longitude: Math.fround(offset * Math.fround(longitudePerColumn)) }
+        : null
     return { address, chunk: chunk.index, row: address - chunk.firstAddress, siteKey, pixel, x, y, center }
   }
 

@@ -273,6 +273,30 @@ fn ${internal}dispatch(
 `
 }
 
+export type GeographicRegion = Readonly<{ south: number; north: number; west: number; east: number }>
+
+// Round toward the interior so an f32 comparison cannot admit a center just outside a decimal bound.
+function boundLiteral(bound: number, lower: boolean) {
+  const rounded = Math.fround(bound)
+  let value = rounded
+  if (lower ? rounded < bound : rounded > bound) {
+    const bits = new Uint32Array(new Float32Array([rounded]).buffer)
+    const positive = rounded > 0
+    if (rounded === 0) bits[0] = lower ? 1 : 0x80000001
+    else bits[0] += positive === lower ? 1 : -1
+    value = new Float32Array(bits.buffer)[0]
+  }
+  return Number.isInteger(value) ? `${value}.0` : String(value)
+}
+
+/** Inclusive bounds over the canonical f32 cell centers. Padding has NO_DATA coordinates. */
+export function geographicPredicate(region: GeographicRegion, latitude: string, longitude: string) {
+  const longitudeOperator = region.west > region.east ? '||' : '&&'
+  return `has_data(${latitude}) && has_data(${longitude}) &&
+    ${latitude} >= ${boundLiteral(region.south, true)} && ${latitude} <= ${boundLiteral(region.north, false)} &&
+    (${longitude} >= ${boundLiteral(region.west, true)} ${longitudeOperator} ${longitude} <= ${boundLiteral(region.east, false)})`
+}
+
 // The compiler validates editable WGSL with private identifiers chosen to
 // avoid collisions with names in the submitted module.
 export function prepareScoreShader(
@@ -280,6 +304,7 @@ export function prepareScoreShader(
   manifest: ScoreManifest,
   planetary?: PlanetaryShaderData,
   publication?: string,
+  region?: GeographicRegion | null,
 ) {
   const lowered = lowerPlanetaryCalls(source, planetary)
   source = lowered.source.replace(/\r\n?/g, '\n')
@@ -298,7 +323,7 @@ export function prepareScoreShader(
     const denomLiteral = /[.e]/.test(denomText) ? denomText : `${denomText}.0`
     return `${internal}value(rows, ${column}u, row, ${origin}i, ${denomLiteral})`
   })
-  const needsGeo = identifiers.has('latitude_deg') || identifiers.has('longitude_deg')
+  const needsGeo = Boolean(region) || identifiers.has('latitude_deg') || identifiers.has('longitude_deg')
   const needsGrid = needsGeo || identifiers.has('grid_x') || identifiers.has('grid_y')
   const engineCode = readsColumns
     ? sourceCodeWGSL
@@ -324,9 +349,9 @@ fn ${internal}value(rows: u32, field: u32, row: u32, origin: i32, denominator: f
     ? `
   let location = ${lookupLayout.rowGeometryOffset}u + grid_y * ${lookupLayout.rowStride}u;
   let x_offset = f32(grid_x) + 0.5 - ${GRID_WIDTH / 2}.0;
-  let inside = abs(x_offset) < f32(${internal}lookup[location + ${lookupLayout.validHalfWidthOffset}u]);
-  let latitude = select(NO_DATA, bitcast<f32>(${internal}lookup[location + ${lookupLayout.latitudeOffset}u]), inside);
-  let longitude = select(NO_DATA, x_offset * bitcast<f32>(${internal}lookup[location + ${lookupLayout.lonScaleOffset}u]), inside);`
+  let valid_center = abs(x_offset) < f32(${internal}lookup[location + ${lookupLayout.validHalfWidthOffset}u]);
+  let latitude = select(NO_DATA, bitcast<f32>(${internal}lookup[location + ${lookupLayout.latitudeOffset}u]), valid_center);
+  let longitude = select(NO_DATA, x_offset * bitcast<f32>(${internal}lookup[location + ${lookupLayout.lonScaleOffset}u]), valid_center);`
     : ''
   const bindings = [
     readsColumns && `@group(0) @binding(0) var<storage, read> ${internal}packed_input: array<u32>;`,
@@ -341,10 +366,12 @@ ${bindings}
 ${engineCode}
 ${planetShaderFunctions(internal, lowered.slots)}
 fn ${internal}evaluate(rows: u32, row: u32, first_site: u32) -> u32 {${gridCode}${geoCode}
-  let result: f32 = score(EarthCell(
+  let cell = EarthCell(
     ${fields.join(',\n    ')},
     ${needsGeo ? 'latitude, longitude' : 'NO_DATA, NO_DATA'}, ${needsGrid ? 'grid_x, grid_y' : '0u, 0u'}
-  ));
+  );
+  let result: f32 = score(cell);
+  ${region ? `let inside = ${geographicPredicate(region, 'latitude', 'longitude')};\n  if (!inside) { return ${SCORE_MISSING}u; }` : ''}
   let exponent = bitcast<u32>(result) & 0x7f800000u;
   if (exponent == 0x7f800000u || result < 0.0) {
     return ${SCORE_MISSING}u;
@@ -363,7 +390,7 @@ ${scoreEntryPoint(internal, publication)}
     sourceLines: source.split('\n').length,
     scoreLocation,
     planetaryAliases: [...lowered.slots.values()].map(({ alias, body }) => [alias, `${body}_point`] as const),
-    callLine: (source + '\n' + scorePrelude + suffix.slice(0, suffix.indexOf('score(EarthCell('))).split('\n').length,
+    callLine: (source + '\n' + scorePrelude + suffix.slice(0, suffix.indexOf('score(cell)'))).split('\n').length,
   }
 }
 

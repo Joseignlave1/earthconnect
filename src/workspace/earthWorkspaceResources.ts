@@ -3,6 +3,8 @@ import { raceAbort } from '../earth-score/abort.ts'
 import {
   loadEarthScore,
   type EarthScoreOptions,
+  type GeographicRegion,
+  type ShaderOptions,
   type PackedEarthScore,
   type PlanetaryShaderData,
 } from '../earth-score/index.ts'
@@ -32,8 +34,7 @@ async function acquireWorldScore(
   world: World,
   shaderSource: string,
   config: { bankSize: number; bankCount: number },
-  signal?: AbortSignal,
-  points?: PlanetaryShaderData,
+  { signal, points, region }: ShaderOptions,
 ): Promise<SharedScoreLease> {
   async function compute(computeSignal?: AbortSignal) {
     const earth = await raceAbort(world.loading, computeSignal)
@@ -44,7 +45,7 @@ async function acquireWorldScore(
         earth,
         shaderSource,
         config,
-        { signal: computeSignal, points },
+        { signal: computeSignal, points, region },
       )
       return {
         textures,
@@ -60,7 +61,7 @@ async function acquireWorldScore(
   if (points) return ownComputedScore(device, await compute(signal))
   return acquireSharedComputedScore({
     device,
-    key: shaderSource,
+    key: JSON.stringify([shaderSource, region && [region.south, region.north, region.west, region.east]]),
     ...config,
     signal,
     compute,
@@ -176,8 +177,9 @@ export function createEarthWorkspaceResources(
           config: { bankSize: number; bankCount: number },
           signal?: AbortSignal,
           points?: PlanetaryShaderData,
+          region?: GeographicRegion | null,
         ): Promise<SharedScoreLease> {
-          return acquireWorldScore(device, active.world, shaderSource, config, signal, points)
+          return acquireWorldScore(device, active.world, shaderSource, config, { signal, points, region })
         },
         release() {
           if (released) return
