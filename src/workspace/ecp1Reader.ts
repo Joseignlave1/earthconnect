@@ -22,9 +22,9 @@ const FLAG_CONSTANT = 1 << 2
 const FLAG_MASK_REF = 1 << 3
 const FLAG_VALID_SCALAR = 1 << 4
 
-const STATUS_AVAILABLE = 1
-const STATUS_NO_DATA = 2
-const STATUS_OUTSIDE_COVERAGE = 3
+export const STATUS_AVAILABLE = 1
+export const STATUS_NO_DATA = 2
+export const STATUS_OUTSIDE_COVERAGE = 3
 
 const PLANET_RADII_M = { moon: 1_737_400, mars: 3_396_190 } as const
 

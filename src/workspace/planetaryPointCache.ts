@@ -1,10 +1,10 @@
 import { raceAbort } from '../earth-score/abort.ts'
 import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
-import type { PlanetaryShaderMeasurement } from '../earth-score/planetShaderSchema.ts'
+import type { SampleMeasurement } from '../earthIndexApi.ts'
 import type { BodyId } from '../explorerData.ts'
 
 export type CachedPlanetarySample = Readonly<{
-  measurements: readonly PlanetaryShaderMeasurement[]
+  measurements: readonly SampleMeasurement[]
   partial: boolean
   cached: boolean
 }>

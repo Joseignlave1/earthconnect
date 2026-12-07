@@ -15,7 +15,7 @@ import { SurfaceRenderer } from '../shader-test/renderer.ts'
 import { scoreManifestUrl, type WorkspaceAssets } from './workspaceAssets.ts'
 import type { SolarFocus } from './solarCamera.ts'
 import { SolarScene } from './solarScene.ts'
-import { coordinatesValid, pointKey } from './planetaryPointCache.ts'
+import { coordinatesValid, pointKey, type CachedPlanetarySample } from './planetaryPointCache.ts'
 import { createEarthWorkspaceResources, type EarthWorkspaceResources } from './earthWorkspaceResources.ts'
 import type { PlanetaryCall } from './planetaryShaderAnalysis.ts'
 import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
@@ -44,6 +44,7 @@ type World = ReturnType<EarthWorkspaceResources['acquireWorld']>
 export type Commands = {
   place: (reference: Reference) => void
   pickSourceAt: (clientX: number, clientY: number) => Reference | undefined
+  readPoint: (reference: Reference, signal: AbortSignal) => Promise<CachedPlanetarySample>
   freezePoint: (reference: Reference, signal: AbortSignal) => Promise<{ code: string; partial: boolean }>
   retry: () => void
   setProjection: (projection: 'globe' | 'plane') => void
@@ -480,11 +481,16 @@ export class EarthWorkspaceSession implements Commands {
     return { source: job.source, status: 'error', failure, diagnostics }
   }
 
-  async freezePoint(reference: Reference, signal: AbortSignal) {
-    const sample = await this.shared.readPoint(reference, signal).catch(error => {
-      signal.throwIfAborted()
+  async readPoint(reference: Reference, signal: AbortSignal) {
+    const activeSignal = AbortSignal.any([signal, this.lifecycle.signal])
+    return this.shared.readPoint(reference, activeSignal).catch(error => {
+      activeSignal.throwIfAborted()
       throw new Error(friendlyApiError(error))
     })
+  }
+
+  async freezePoint(reference: Reference, signal: AbortSignal) {
+    const sample = await this.readPoint(reference, signal)
     signal.throwIfAborted()
     return {
       code: freezePlanetaryShaderPoint({

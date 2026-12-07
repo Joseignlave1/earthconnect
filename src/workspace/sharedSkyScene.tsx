@@ -16,6 +16,7 @@ import type { WorkspaceAssets } from './workspaceAssets.ts'
 import type { WgslDiagnostic } from './WgslEditor'
 import type { PreviewControl } from './assistantToolHost.ts'
 import { usePreviewControl } from './usePreviewControl.ts'
+import { usePointInspection } from './usePointInspection.tsx'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources'
 import { formatPointCall, type PlanetaryCoordinates } from './planetaryPointCache.ts'
 import {
@@ -456,10 +457,12 @@ function SceneInspection({
   inspection,
   shaderActive,
   footer,
+  children,
 }: {
   inspection: NonNullable<SceneEngine['inspection']>
   shaderActive: boolean
   footer?: boolean
+  children?: ReactNode
 }) {
   const { inspectionScore, inspectionElevation } = inspectionReading(inspection, shaderActive)
   if (footer) {
@@ -468,6 +471,7 @@ function SceneInspection({
         <span>{formatPoint(inspection)}</span>
         <span>{inspectionScore}</span>
         {inspectionElevation && <span title="Elevation">{inspectionElevation}</span>}
+        {children}
       </div>
     )
   }
@@ -477,6 +481,7 @@ function SceneInspection({
       <div>
         <span>{inspectionScore}</span>
         {inspectionElevation && <span>{inspectionElevation}</span>}
+        {children}
       </div>
     </div>
   )
@@ -484,6 +489,7 @@ function SceneInspection({
 
 function ScenePreviewFooter({
   pointPicker,
+  inspectButton,
   earth,
   engine,
   projection,
@@ -491,6 +497,7 @@ function ScenePreviewFooter({
   status: { progress, partial, shaderError, error, retry },
 }: {
   pointPicker: ReactNode
+  inspectButton: ReactNode
   earth: boolean
   engine: SceneEngine
   projection: Projection
@@ -502,6 +509,7 @@ function ScenePreviewFooter({
   return (
     <footer className="sky-preview-footer" aria-label="Preview controls and status">
       {pointPicker}
+      {!earth && inspectButton}
       {showEarthTools && (
         <button
           type="button"
@@ -526,7 +534,9 @@ function ScenePreviewFooter({
         </div>
       )}
       {earth && engine.inspection && (
-        <SceneInspection inspection={engine.inspection} shaderActive={engine.shaderActive} footer />
+        <SceneInspection inspection={engine.inspection} shaderActive={engine.shaderActive} footer>
+          {inspectButton}
+        </SceneInspection>
       )}
       {progress && <span role="status">{progress}</span>}
       {partial && (
@@ -595,6 +605,13 @@ export function SkyScene(props: SkySceneProps) {
   const showStandaloneEarth = !footer && earth
   const status = sceneStatus(earth, engine, failed?.message)
   const point = source ? points[source] : undefined
+  const { button: inspectButton, panel: inspectionPanel } = usePointInspection(
+    body,
+    point,
+    engine,
+    formatPoint,
+    props.visible,
+  )
   const pointPicker = source && (
     <PointPicker
       key={`${source}/${point?.latitude}/${point?.longitude}`}
@@ -631,14 +648,23 @@ export function SkyScene(props: SkySceneProps) {
           <SceneEarthTools projection={projection} project={project} engine={engine} />
         )}
         {showStandaloneEarth && engine.inspection && (
-          <SceneInspection inspection={engine.inspection} shaderActive={engine.shaderActive} />
+          <SceneInspection inspection={engine.inspection} shaderActive={engine.shaderActive}>
+            {inspectButton}
+          </SceneInspection>
         )}
-        {!footer && source && <div className="sky-standalone-point-picker">{pointPicker}</div>}
+        {!footer && source && (
+          <div className="sky-standalone-point-picker">
+            {pointPicker}
+            {inspectButton}
+          </div>
+        )}
+        {inspectionPanel}
       </div>
 
       {footer && (
         <ScenePreviewFooter
           pointPicker={pointPicker}
+          inspectButton={inspectButton}
           earth={earth}
           engine={engine}
           projection={projection}

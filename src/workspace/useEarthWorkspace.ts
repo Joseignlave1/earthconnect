@@ -31,6 +31,11 @@ export function useEarthWorkspace(
   const commands = useRef<Commands>(null)
   const place = useCallback<Commands['place']>(reference => commands.current?.place(reference), [])
   const pickSourceAt = useCallback<Commands['pickSourceAt']>((...args) => commands.current?.pickSourceAt(...args), [])
+  const readPoint = useCallback<Commands['readPoint']>(
+    (...args) =>
+      commands.current?.readPoint(...args) ?? Promise.reject(new Error('The point sampler is still starting.')),
+    [],
+  )
   const freezePoint = useCallback<Commands['freezePoint']>(
     (...args) =>
       commands.current?.freezePoint(...args) ?? Promise.reject(new Error('The point sampler is still starting.')),
@@ -96,6 +101,7 @@ export function useEarthWorkspace(
     ...state,
     place,
     pickSourceAt,
+    readPoint,
     freezePoint,
     retry,
     setProjection,
