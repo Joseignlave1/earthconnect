@@ -432,6 +432,8 @@ function SceneViewport({
   project,
   engine,
   regionControl,
+  fileId,
+  sourceCode,
   pointPicker,
   inspectButton,
   inspectionPanel,
@@ -448,6 +450,8 @@ function SceneViewport({
   project: (projection: Projection) => void
   engine: SceneEngine
   regionControl: ReactNode
+  fileId?: string
+  sourceCode: string
   pointPicker: ReactNode
   inspectButton: ReactNode
   inspectionPanel: ReactNode
@@ -471,7 +475,10 @@ function SceneViewport({
           project={project}
           engine={engine}
           regionControl={regionControl}
-          hidden={!showStandaloneEarth || !engine.ready}
+          fileId={fileId}
+          source={sourceCode}
+          formatPoint={formatPoint}
+          hidden={!showStandaloneEarth || (!engine.ready && !engine.exportSnapshot)}
         />
       )}
       {showStandaloneEarth && engine.inspection && (
@@ -490,36 +497,19 @@ function SceneViewport({
   )
 }
 
-export function SkyScene(props: SkySceneProps) {
-  const { assets, resources, fileId, onInsert, footer, initialView, onControl } = props
-  const canvas = useRef<HTMLCanvasElement>(null)
+function useSceneBodyControl(
+  canvas: RefObject<HTMLCanvasElement | null>,
+  { assets, resources, initialView, onControl }: SkySceneProps,
+) {
   const [pointActions, setPointActions] = useState<PointActions | null>(null)
   const [body, setBody] = useState<World>('earth')
   const [projection, setProjection] = useState<Projection>('globe')
   const [points, setPoints] = useState<Partial<Record<BodyId, Point>>>({})
-  const earth = body === 'earth'
   const engine = useEarthWorkspace(canvas, assets, pickPoint, resources, initialView)
-  const { region, regionControl } = useSceneRegion(engine, fileId, earth)
-  const failed = useSceneShader(engine, props, canvas, region)
 
   function project(next: Projection) {
     setProjection(next)
     engine.setProjection(next)
-  }
-
-  function focus(next: World) {
-    setPointActions(null)
-    if (next !== 'earth' && projection === 'plane') project('globe')
-    setBody(next)
-    engine.focus(next)
-  }
-
-  function focusLocation(next: World, latitude: number, longitude: number) {
-    setPointActions(null)
-    if (next !== 'earth' && projection === 'plane') project('globe')
-    setBody(next)
-    engine.focusLocation(next, latitude, longitude)
-    if (next !== 'earth') stagePoint(next, latitude, longitude)
   }
 
   function stagePoint(source: BodyId, latitude: number, longitude: number) {
@@ -532,6 +522,23 @@ export function SkyScene(props: SkySceneProps) {
     if (body === source) stagePoint(source, latitude, longitude)
   }
 
+  function selectBody(next: World) {
+    setPointActions(null)
+    if (next !== 'earth' && projection === 'plane') project('globe')
+    setBody(next)
+  }
+
+  function focus(next: World) {
+    selectBody(next)
+    engine.focus(next)
+  }
+
+  function focusLocation(next: World, latitude: number, longitude: number) {
+    selectBody(next)
+    engine.focusLocation(next, latitude, longitude)
+    if (next !== 'earth') stagePoint(next, latitude, longitude)
+  }
+
   usePreviewControl({ engine, body, focus, focusLocation, project, stagePoint }, onControl)
 
   function openSurfaceActions(event: ReactMouseEvent<HTMLCanvasElement>) {
@@ -542,10 +549,32 @@ export function SkyScene(props: SkySceneProps) {
     setPointActions({ x: event.clientX, y: event.clientY, trigger: event.currentTarget })
   }
 
+  return {
+    engine,
+    body,
+    projection,
+    points,
+    pointActions,
+    setPointActions,
+    project,
+    focus,
+    openSurfaceActions,
+  }
+}
+
+export function SkyScene(props: SkySceneProps) {
+  const { fileId, onInsert, footer } = props
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const ctrl = useSceneBodyControl(canvas, props)
+  const { engine, body } = ctrl
+  const earth = body === 'earth'
+  const { region, regionControl } = useSceneRegion(engine, fileId, earth)
+  const failed = useSceneShader(engine, props, canvas, region)
+
   const source = earth ? null : body
   const showStandaloneEarth = !footer && earth
   const status = sceneStatus(earth, engine, failed?.message)
-  const point = source ? points[source] : undefined
+  const point = source ? ctrl.points[source] : undefined
   const { button: inspectButton, panel: inspectionPanel } = usePointInspection(
     body,
     point,
@@ -560,32 +589,34 @@ export function SkyScene(props: SkySceneProps) {
       point={point}
       onInsert={onInsert}
       onCopy={engine.freezePoint}
-      actions={pointActions}
-      onActions={setPointActions}
+      actions={ctrl.pointActions}
+      onActions={ctrl.setPointActions}
     />
   )
 
   return (
     <div
       className="sky-map"
-      data-focus={body}
-      data-projection={projection}
+      data-focus={ctrl.body}
+      data-projection={ctrl.projection}
       data-preview-file={fileId}
       data-with-footer={footer || undefined}
     >
       <SceneViewport
         canvas={canvas}
-        openSurfaceActions={openSurfaceActions}
-        body={body}
-        focus={focus}
+        openSurfaceActions={ctrl.openSurfaceActions}
+        body={ctrl.body}
+        focus={ctrl.focus}
         footer={footer}
         status={status}
         showStandaloneEarth={showStandaloneEarth}
         source={source}
-        projection={projection}
-        project={project}
+        projection={ctrl.projection}
+        project={ctrl.project}
         engine={engine}
         regionControl={regionControl}
+        fileId={fileId}
+        sourceCode={props.assembled.source}
         pointPicker={pointPicker}
         inspectButton={inspectButton}
         inspectionPanel={inspectionPanel}
@@ -598,8 +629,8 @@ export function SkyScene(props: SkySceneProps) {
           regionControl={regionControl}
           earth={earth}
           engine={engine}
-          projection={projection}
-          project={project}
+          projection={ctrl.projection}
+          project={ctrl.project}
           fileId={fileId}
           source={props.assembled.source}
           formatPoint={formatPoint}

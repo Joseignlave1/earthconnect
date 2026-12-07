@@ -81,10 +81,12 @@ function findPreview(group: IEditorGroup, fileId: string) {
   return group.editors.find(input => input instanceof ShaderPreviewInput && input.fileId === fileId)
 }
 
+function isPinnedUtility(input: IEditorGroup['activeEditor']) {
+  return input instanceof AssistantChatInput || input instanceof DataReferenceInput
+}
+
 function isAuxiliary(input: IEditorGroup['activeEditor']) {
-  return (
-    input instanceof ShaderPreviewInput || input instanceof AssistantChatInput || input instanceof DataReferenceInput
-  )
+  return input instanceof ShaderPreviewInput || isPinnedUtility(input)
 }
 
 type OpenPreview = { group: IEditorGroup; input: ShaderPreviewInput }
@@ -504,9 +506,9 @@ class ShaderWorkbenchSession {
     const ordered = this.orderedGroups()
     const existingSource = ordered.find(group => group.editors.some(input => getFileId(input.resource)))
     if (existingSource) return existingSource
-    if (!(activeGroup.activeEditor instanceof AssistantChatInput)) return activeGroup
+    if (!isPinnedUtility(activeGroup.activeEditor)) return activeGroup
     const main = this.groups.mainPart
-    const other = ordered.find(group => group !== activeGroup && !(group.activeEditor instanceof AssistantChatInput))
+    const other = ordered.find(group => group !== activeGroup && !isPinnedUtility(group.activeEditor))
     if (other) return main.addGroup(other, GroupDirection.DOWN)
     return main.addGroup(activeGroup, this.host.clientWidth >= 760 ? GroupDirection.RIGHT : GroupDirection.DOWN)
   }
@@ -532,7 +534,7 @@ class ShaderWorkbenchSession {
       if (!entry || this.groups.groups.some(group => group.findEditors(entry.resource).length > 0)) continue
       const affinity = this.sourceGroupIds.get(id)
       const previous = affinity === undefined ? undefined : this.groups.mainPart.getGroup(affinity)
-      const destination = previous && !(previous.activeEditor instanceof AssistantChatInput) ? previous : target
+      const destination = previous && !isPinnedUtility(previous.activeEditor) ? previous : target
       await this.open(id, destination, true)
       if (id === activeFileId) openedActiveFile = true
     }
@@ -668,9 +670,9 @@ class ShaderWorkbenchSession {
     const direction = this.host.clientWidth >= 760 ? GroupDirection.RIGHT : GroupDirection.UP
     const adjacent = main.findGroup({ direction }, source)
     const previous = this.previewGroupIds.get(fileId)
-    // A new preview never covers the chat tab: the reply the user is reading would disappear behind it.
+    // A new preview never covers the chat or data reference tab.
     const free = (group: IEditorGroup | undefined) =>
-      group && !(group.activeEditor instanceof AssistantChatInput) ? group : undefined
+      group && !isPinnedUtility(group.activeEditor) ? group : undefined
     const group =
       ordered.find(candidate => findPreview(candidate, fileId)) ??
       free(previous === undefined ? undefined : main.getGroup(previous)) ??

@@ -165,3 +165,25 @@ test('unused helpers cannot add field pairs to a reachable planetary body', () =
     ['moon:relief_5km_m:terrain.relief_5km_m'],
   )
 })
+
+test('branch reassignment of an outer variable unions both planetary bodies without leaking shadowed locals', () => {
+  const source = `fn score(cell: EarthCell) -> f32 {
+    var terrain = moon_point(1.0, 2.0).terrain;
+    if (cell.latitude_deg > 0.0) {
+      terrain = mars_point(1.0, 2.0).terrain;
+    } else {
+      let terrain = mars_point(0.0, 0.0).minerals;
+      _ = terrain.fit_error;
+    }
+    return cell.slope_mean_deg + terrain.slope_1km_deg;
+  }`
+  const notices = usedVariableComparisons(source, ['moon', 'mars'])
+  assert.deepEqual(
+    notices
+      .filter(n => n.classification === 'derived')
+      .map(n => n.id)
+      .sort(),
+    ['mars:slope_mean_deg:terrain.slope_1km_deg', 'moon:slope_mean_deg:terrain.slope_1km_deg'],
+  )
+  assert.ok(notices.some(n => n.body === 'mars' && n.planetaryField === 'minerals.fit_error'))
+})

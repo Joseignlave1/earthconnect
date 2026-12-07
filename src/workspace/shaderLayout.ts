@@ -107,13 +107,18 @@ export function initialPreviewFileId(files: readonly { id: string }[], activeFil
   const fallback = valid.has(activeFileId) ? activeFileId : undefined
   const saved = loadSavedEditorLayout(activeFileId)
   if (!saved || saved.addPreview) return fallback
-  let hadPreview = false
+  let hadValidPreview = false
+  let hadDeletedPreview = false
   for (const group of saved.snapshot.groups) {
-    if (group.tabs.some(isPreviewTab)) hadPreview = true
+    for (const tab of group.tabs) {
+      if (!isPreviewTab(tab)) continue
+      if (valid.has(tab.previewFileId)) hadValidPreview = true
+      else hadDeletedPreview = true
+    }
     if (isPreviewTab(group.active) && valid.has(group.active.previewFileId)) {
       return group.active.previewFileId
     }
   }
-  // If the saved layout had previews for deleted files, prewarm the fallback preview; if it had none, respect that.
-  return hadPreview ? fallback : undefined
+  // Prewarm the fallback only when every saved preview targeted a deleted file; keep hidden valid previews parked.
+  return !hadValidPreview && hadDeletedPreview ? fallback : undefined
 }

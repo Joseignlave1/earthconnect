@@ -199,27 +199,35 @@ class ScoreScanner {
     return []
   }
 
-  private declaration(i: number, end: number, bindings: Bindings) {
+  private declaration(i: number, end: number, bindings: Bindings, locals: Set<string>) {
     const { tokens } = this.module
     const equals = this.module.until(i + 2, end, '=')
     const type = tokens[i + 2] === ':' ? tokens[i + 3] : ''
     const roots = this.expression({ start: equals + 1, end }, bindings)
+    locals.add(tokens[i + 1])
     bindings.set(tokens[i + 1], roots.length ? roots : (typedRoots.get(type) ?? []))
   }
 
-  private block({ start, end }: Span, bindings: Bindings, returns: Set<string>) {
+  private block({ start, end }: Span, bindings: Bindings, returns: Set<string>): Set<string> {
     const { tokens, closing } = this.module
+    const locals = new Set<string>()
     for (let i = start; i < end; ) {
       const token = tokens[i]
       if (token === '{') {
         const close = closing.get(i) ?? end
-        this.block({ start: i + 1, end: close }, new Map(bindings), returns)
+        const child = new Map(bindings)
+        const childLocals = this.block({ start: i + 1, end: close }, child, returns)
+        for (const [name, roots] of child) {
+          if (childLocals.has(name) || !bindings.has(name)) continue
+          const existing = bindings.get(name) ?? []
+          bindings.set(name, [...new Set([...existing, ...roots])])
+        }
         i = close + 1
       } else if (['let', 'var', 'const', 'return'].includes(token)) {
         const stop = this.module.until(i + 1, end, ';')
         if (token === 'return') {
           this.expression({ start: i + 1, end: stop }, bindings).forEach(root => returns.add(root))
-        } else this.declaration(i, stop, bindings)
+        } else this.declaration(i, stop, bindings, locals)
         i = stop + 1
       } else if (bindings.has(token) && tokens[i + 1] === '=' && tokens[i + 2] !== '=') {
         const stop = this.module.until(i + 2, end, ';')
@@ -227,6 +235,7 @@ class ScoreScanner {
         i = stop + 1
       } else i = this.primary(i, end, bindings).next
     }
+    return locals
   }
 }
 

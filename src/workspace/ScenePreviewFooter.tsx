@@ -64,34 +64,98 @@ export function SceneInspection({
   )
 }
 
+function StandaloneEarthActions({
+  engine,
+  fileId,
+  source,
+  compareOpen,
+  comparisonId,
+  onToggleCompare,
+}: {
+  engine: SceneEngine
+  fileId?: string
+  source: string
+  compareOpen: boolean
+  comparisonId: string
+  onToggleCompare: () => void
+}) {
+  if (!fileId) return null
+  const showExport = engine.ready || engine.exportSnapshot != null
+  if (!engine.ready && !showExport) return null
+  return (
+    <div className="sky-standalone-actions sky-glass">
+      {engine.ready && (
+        <button type="button" aria-expanded={compareOpen} aria-controls={comparisonId} onClick={onToggleCompare}>
+          Compare
+        </button>
+      )}
+      {showExport && (
+        <ExportResults
+          fileId={fileId}
+          snapshot={engine.exportSnapshot}
+          source={source}
+          latestRunId={engine.lastRunId}
+          busy={engine.busy}
+        />
+      )}
+    </div>
+  )
+}
+
 export function SceneEarthTools({
   projection,
   project,
   engine,
   regionControl,
+  fileId,
+  source,
+  formatPoint,
   hidden,
 }: {
   projection: Projection
   project: (projection: Projection) => void
   engine: SceneEngine
   regionControl: ReactNode
+  fileId?: string
+  source: string
+  formatPoint: (point: { latitude: number; longitude: number }) => string
   hidden: boolean
 }) {
+  const [compareOpen, setCompareOpen] = useState(false)
+  const comparisonId = useId()
   return (
     <div className="sky-earth-tools" hidden={hidden}>
-      <div className="sky-projection sky-glass" role="group" aria-label="Earth projection">
-        <button type="button" aria-pressed={projection === 'globe'} onClick={() => project('globe')}>
-          Globe
-        </button>
-        <button type="button" aria-pressed={projection === 'plane'} onClick={() => project('plane')}>
-          Flat map
-        </button>
-      </div>
+      {engine.ready && (
+        <div className="sky-projection sky-glass" role="group" aria-label="Earth projection">
+          <button type="button" aria-pressed={projection === 'globe'} onClick={() => project('globe')}>
+            Globe
+          </button>
+          <button type="button" aria-pressed={projection === 'plane'} onClick={() => project('plane')}>
+            Flat map
+          </button>
+        </div>
+      )}
       {regionControl}
-      {engine.shaderActive && engine.comparability.length > 0 && (
+      <StandaloneEarthActions
+        engine={engine}
+        fileId={fileId}
+        source={source}
+        compareOpen={compareOpen}
+        comparisonId={comparisonId}
+        onToggleCompare={() => setCompareOpen(open => !open)}
+      />
+      {engine.ready && engine.shaderActive && engine.comparability.length > 0 && (
         <ResultComparabilityPopover notices={engine.comparability} />
       )}
-      {engine.mapName && (
+      {fileId && (
+        <EarthComparisonPanel
+          id={comparisonId}
+          open={engine.ready && !hidden && compareOpen}
+          engine={engine}
+          formatPoint={formatPoint}
+        />
+      )}
+      {engine.ready && engine.mapName && (
         <aside
           className="sky-legend sky-glass"
           aria-label={engine.shaderActive ? 'Relative score' : 'Relative similarity'}
@@ -224,6 +288,7 @@ export function ScenePreviewFooter({
   const [compareOpen, setCompareOpen] = useState(false)
   const comparisonId = useId()
   const showEarthTools = earth && engine.ready
+  const showRecoveringExport = Boolean(earth && !engine.ready && fileId && engine.exportSnapshot)
   return (
     <footer className="sky-preview-footer" aria-label="Preview controls and status">
       {pointPicker}
@@ -239,6 +304,15 @@ export function ScenePreviewFooter({
           compareOpen={compareOpen}
           comparisonId={comparisonId}
           onToggleCompare={() => setCompareOpen(open => !open)}
+        />
+      )}
+      {showRecoveringExport && fileId && (
+        <ExportResults
+          fileId={fileId}
+          snapshot={engine.exportSnapshot}
+          source={source}
+          latestRunId={engine.lastRunId}
+          busy={engine.busy}
         />
       )}
       {earth && engine.inspection && (

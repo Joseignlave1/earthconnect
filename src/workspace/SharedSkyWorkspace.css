@@ -221,12 +221,41 @@
 }
 .sky-earth-tools {
   left: var(--sky-edge);
-  width: 185px;
+  width: min(280px, calc(100cqw - 2 * var(--sky-edge)));
   display: grid;
   gap: 8px;
 }
 .sky-earth-tools[hidden] {
   display: none;
+}
+.sky-standalone-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  justify-self: start;
+  padding: 4px 7px;
+  font-size: 12px;
+}
+.shared-sky .sky-map .sky-standalone-actions button {
+  min-height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+.shared-sky .sky-map .sky-standalone-actions button:is(:hover:not(:disabled), [aria-expanded="true"]) {
+  background: var(--vscode-toolbar-hoverBackground, #272727);
+}
+.sky-earth-tools .sky-comparison {
+  border: 1px solid var(--vscode-editorGroupHeader-tabsBorder, #242424);
+  border-radius: 6px;
+  background: var(--vscode-editorWidget-background, #120e1b);
+  color: var(--vscode-editor-foreground, #c9d1d9);
+  padding: 8px 10px;
 }
 .sky-legend {
   display: grid;
@@ -320,6 +349,7 @@
 
 .sky-preview-viewport {
   position: relative;
+  container-type: inline-size;
   min-width: 0;
   min-height: 0;
   height: 100%;
