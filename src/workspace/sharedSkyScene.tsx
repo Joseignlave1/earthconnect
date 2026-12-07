@@ -15,6 +15,7 @@ import moonCamera from '../assets/moon-camera.webp'
 import type { WorkspaceAssets } from './workspaceAssets.ts'
 import type { WgslDiagnostic } from './WgslEditor'
 import type { PreviewControl } from './assistantToolHost.ts'
+import { EarthComparisonPanel } from './EarthComparisonPanel.tsx'
 import { usePreviewControl } from './usePreviewControl.ts'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources'
 import { formatPointCall, type PlanetaryCoordinates } from './planetaryPointCache.ts'
@@ -497,19 +498,31 @@ function ScenePreviewFooter({
   project: (projection: Projection) => void
   status: SceneStatus
 }) {
+  const [compareOpen, setCompareOpen] = useState(false)
+  const comparisonId = useId()
   const showEarthTools = earth && engine.ready
   const toggleProjection = projection === 'globe' ? 'plane' : 'globe'
   return (
     <footer className="sky-preview-footer" aria-label="Preview controls and status">
       {pointPicker}
       {showEarthTools && (
-        <button
-          type="button"
-          title={projection === 'globe' ? 'Switch to flat map' : 'Switch to globe'}
-          onClick={() => project(toggleProjection)}
-        >
-          {projection === 'globe' ? 'Globe' : 'Flat map'}
-        </button>
+        <>
+          <button
+            type="button"
+            title={projection === 'globe' ? 'Switch to flat map' : 'Switch to globe'}
+            onClick={() => project(toggleProjection)}
+          >
+            {projection === 'globe' ? 'Globe' : 'Flat map'}
+          </button>
+          <button
+            type="button"
+            aria-expanded={compareOpen}
+            aria-controls={comparisonId}
+            onClick={() => setCompareOpen(open => !open)}
+          >
+            Compare
+          </button>
+        </>
       )}
       {showEarthTools && engine.mapName && (
         <div className="sky-preview-legend">
@@ -544,6 +557,12 @@ function ScenePreviewFooter({
           )}
         </div>
       )}
+      <EarthComparisonPanel
+        id={comparisonId}
+        open={showEarthTools && compareOpen}
+        engine={engine}
+        formatPoint={formatPoint}
+      />
     </footer>
   )
 }

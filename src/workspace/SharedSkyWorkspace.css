@@ -341,7 +341,7 @@
   white-space: nowrap;
 }
 
-.shared-sky .sky-map .sky-preview-footer button:hover {
+.shared-sky .sky-map .sky-preview-footer button:is(:hover, [aria-expanded="true"]) {
   background: var(--vscode-toolbar-hoverBackground, #272727);
 }
 
@@ -379,6 +379,107 @@
 .sky-preview-error {
   color: var(--vscode-editorError-foreground, #ff7b72);
   overflow-wrap: anywhere;
+}
+
+.sky-comparison {
+  flex: 0 0 100%;
+  min-width: 0;
+  max-height: 18rem;
+  max-height: min(48cqh, 18rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--vscode-editorGroupHeader-tabsBorder, #242424);
+  padding: 6px 4px;
+  scrollbar-width: thin;
+}
+
+.sky-comparison p {
+  margin: 3px 0;
+}
+
+.sky-comparison-reference {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.sky-comparison-reference select {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--vscode-dropdown-border, #434343);
+  border-radius: 3px;
+  background: var(--vscode-dropdown-background, #161616);
+  color: var(--vscode-dropdown-foreground, inherit);
+  font: inherit;
+}
+
+.sky-comparison-charts {
+  display: grid;
+  gap: 5px;
+  margin: 6px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sky-comparison-chart {
+  padding: 4px 6px;
+  border: 1px solid var(--vscode-editorGroupHeader-tabsBorder, #242424);
+  border-radius: 4px;
+  background: var(--vscode-editor-background, #101010);
+}
+
+.sky-comparison-bar {
+  display: grid;
+  grid-template-columns: 5ch minmax(0, 1fr) 12ch;
+  align-items: center;
+  gap: 0 6px;
+}
+
+.sky-comparison-track {
+  position: relative;
+  overflow: hidden;
+  height: 6px;
+  border-radius: 2px;
+  background: var(--vscode-toolbar-hoverBackground, #272727);
+}
+
+.sky-comparison-track i,
+.sky-comparison-track b {
+  position: absolute;
+  inset-block: 0;
+}
+
+.sky-comparison-track b {
+  width: 2px;
+  translate: -1px;
+  background: var(--vscode-editor-foreground, #c9d1d9);
+  opacity: 0.55;
+}
+
+.sky-comparison-bar[data-body="earth"] i {
+  background: #71b9f1;
+}
+
+.sky-comparison-bar[data-body="moon"] i {
+  background: #c4b5fd;
+}
+
+.sky-comparison-bar[data-body="mars"] i {
+  background: #f4a47e;
+}
+
+.sky-comparison-value {
+  grid-column: 3;
+  text-align: right;
+}
+
+.sky-comparison-axis {
+  grid-column: 2;
+  display: flex;
+  justify-content: space-between;
+  color: var(--vscode-descriptionForeground, #a7a7a7);
+  font-size: 10px;
 }
 
 .sky-point-picker {

@@ -72,6 +72,8 @@ export type WorkspaceState = {
   mapName: string
   shaderActive: boolean
   shaderPartial: boolean
+  /** Samples resolved for the successfully published score map. */
+  planetarySamples?: readonly PlanetaryShaderSample[]
   shaderDiagnostics: ScoreShaderError['diagnostics']
   shaderSource: string | null
 }
@@ -324,6 +326,7 @@ export class EarthWorkspaceSession implements Commands {
         surfaceFailed: false,
         worldSettled: false,
         mapName: '',
+        planetarySamples: undefined,
         busy: Boolean(this.resume),
         status: 'Recovering the Earth surface…',
         error: '',
@@ -452,7 +455,7 @@ export class EarthWorkspaceSession implements Commands {
       const partial = Boolean(points?.samples.some(point => point.partial))
       this.shownJob = job
       this.shown = { source: job.source, distribution: lease.data.distribution, partial }
-      this.update({ shaderActive: true, shaderPartial: partial, status: '' })
+      this.update({ shaderActive: true, shaderPartial: partial, planetarySamples: points?.samples, status: '' })
       settlement = { source: job.source, status: 'ok', partial }
     } catch (error) {
       if (!signal.aborted) settlement = this.reportRunError(job, error)
