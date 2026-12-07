@@ -93,6 +93,15 @@ export function friendlyApiError(error: unknown) {
   return message
 }
 
+function packReader(assets: WorkspaceAssets | undefined, body: BodyId, signal: AbortSignal) {
+  signal.throwIfAborted()
+  return raceAbort(assets ? openLocalPack(assets, body) : openRemotePack(body), signal)
+}
+
+export async function planetaryLayerMetadata(assets: WorkspaceAssets | undefined, body: BodyId, signal: AbortSignal) {
+  return (await packReader(assets, body, signal)).layers
+}
+
 export function createSamplePoint(assets?: WorkspaceAssets) {
   return async function samplePointFromSource(
     body: BodyId,
@@ -100,7 +109,7 @@ export function createSamplePoint(assets?: WorkspaceAssets) {
     longitude: number,
     signal: AbortSignal,
   ): Promise<SampleResult> {
-    const reader = await raceAbort(assets ? openLocalPack(assets, body) : openRemotePack(body), signal)
+    const reader = await packReader(assets, body, signal)
     const result = await reader.samplePoint(latitude, longitude, signal)
     return {
       measurements: result.measurements,

@@ -1,0 +1,192 @@
+.data-reference-pane,
+.data-reference-host,
+.data-reference {
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+}
+.data-reference,
+.result-comparability-popup {
+  color: var(--vscode-editor-foreground, CanvasText);
+  background: var(--vscode-editor-background, Canvas);
+  font: 13px / 1.5 var(--vscode-font-family, system-ui);
+}
+.data-reference {
+  display: flex;
+  flex-direction: column;
+}
+.data-reference button,
+.result-comparability-trigger,
+.result-comparability-popup button {
+  font: inherit;
+  cursor: pointer;
+  border: 1px solid var(--vscode-button-border, transparent);
+  background: var(--vscode-button-secondaryBackground, ButtonFace);
+  color: var(--vscode-button-secondaryForeground, ButtonText);
+  border-radius: 3px;
+  padding: 3px 8px;
+}
+.data-reference button:hover,
+.result-comparability-trigger:hover,
+.result-comparability-popup button:hover {
+  background: var(--vscode-button-secondaryHoverBackground, ButtonFace);
+}
+.data-reference :focus-visible,
+.result-comparability-popup :focus-visible,
+.result-comparability-trigger:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, Highlight);
+  outline-offset: -1px;
+}
+.data-reference-tabs {
+  display: flex;
+  flex: none;
+  background: var(--vscode-editorGroupHeader-tabsBackground, Canvas);
+  border-bottom: 1px solid var(--vscode-panel-border, ButtonBorder);
+}
+.data-reference-tabs button {
+  background: var(--vscode-tab-inactiveBackground, Canvas);
+  color: var(--vscode-tab-inactiveForeground, GrayText);
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+}
+.data-reference-tabs button[aria-selected="true"] {
+  background: var(--vscode-tab-activeBackground, Canvas);
+  color: var(--vscode-tab-activeForeground, CanvasText);
+  border-color: var(--vscode-focusBorder, Highlight);
+}
+.data-reference-panel {
+  flex: 1;
+  overflow: auto;
+  padding: 14px clamp(10px, 3%, 28px);
+  overflow-wrap: anywhere;
+}
+.data-reference-bodies {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+.data-reference-bodies [aria-pressed="true"] {
+  background: var(--vscode-button-background, Highlight);
+  color: var(--vscode-button-foreground, HighlightText);
+}
+.data-reference-list,
+.result-comparability-popup ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.data-reference-list li,
+.result-comparability-popup li {
+  border-bottom: 1px solid var(--vscode-panel-border, ButtonBorder);
+}
+.data-reference summary {
+  padding: 8px 0;
+  cursor: pointer;
+}
+.data-reference summary span {
+  color: var(--vscode-descriptionForeground, GrayText);
+  margin-left: 8px;
+}
+.data-reference-source {
+  padding: 0 10px;
+  border-inline-start: 2px solid var(--vscode-panel-border, ButtonBorder);
+}
+.data-reference h2,
+.result-comparability-popup h2 {
+  font-size: 15px;
+  margin: 8px 0;
+}
+.data-reference h4 {
+  margin: 10px 0 6px;
+}
+.data-reference dd {
+  margin: 0;
+}
+.data-reference dl > div {
+  display: grid;
+  grid-template-columns: minmax(76px, 17%) 1fr;
+  gap: 8px;
+  padding: 3px 0;
+}
+.data-reference dt {
+  color: var(--vscode-descriptionForeground, GrayText);
+}
+.data-reference a {
+  color: var(--vscode-textLink-foreground, LinkText);
+}
+.data-reference code {
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+.data-reference-error {
+  color: var(--vscode-errorForeground, CanvasText);
+}
+.data-reference-badge {
+  display: inline-block;
+  background: var(--vscode-badge-background, ButtonFace);
+  color: var(--vscode-badge-foreground, ButtonText);
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 12px;
+  text-transform: capitalize;
+}
+.data-reference-table {
+  overflow: auto;
+}
+.data-reference-table table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 560px;
+  text-align: left;
+}
+.data-reference-table caption {
+  text-align: left;
+  font-weight: 600;
+  padding: 6px 0;
+}
+.data-reference-table :is(th, td) {
+  border-bottom: 1px solid var(--vscode-panel-border, ButtonBorder);
+  vertical-align: top;
+  padding: 6px;
+}
+.result-comparability-trigger {
+  pointer-events: auto;
+}
+.result-comparability-portal {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 20;
+}
+.result-comparability-positioner {
+  z-index: 1;
+}
+.result-comparability-popup {
+  pointer-events: auto;
+  box-sizing: border-box;
+  width: min(400px, var(--available-width));
+  max-height: min(420px, var(--available-height));
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 10px 12px;
+  background: var(--vscode-editorWidget-background, Canvas);
+  color: var(--vscode-editorWidget-foreground, CanvasText);
+  border: 1px solid var(--vscode-editorWidget-border, ButtonBorder);
+  border-radius: 4px;
+  box-shadow: 0 4px 12px var(--vscode-widget-shadow, transparent);
+}
+.result-comparability-popup header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.result-comparability-popup li {
+  padding: 8px 0;
+}
+.result-comparability-popup p {
+  margin: 3px 0;
+}
